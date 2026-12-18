@@ -34,3 +34,15 @@ most damage when missed.
 
 @CONTRIBUTING.md
 @docs/cpp-style.md
+
+## Experimental Fuji services (personal fork)
+
+This section applies to the fuji-development branch of the personal firmware fork. Preserve the upstream development standards above. Fuji is a separate native-compiled language project; this fork experiments with optional peripheral services. The companion sibling checkout `../fuji` contains the design specification, development context and development log. If available, read its AGENTS.md and relevant docs before new Fuji service work; do not copy private project documents or secrets into this public fork.
+
+- Keep additions portable between FujiNet-PC and ESP-IDF builds; favor isolated service libraries, existing filesystem/device/bus abstractions and upstream conventions. Keep vendored dependencies pinned and modifications limited. Don't edit generated configuration.
+- Current proof of concept: embedded SQLite on the PC target, a thin database wrapper and startup smoke test. Treat it as experimental. Review and make the test opt-in/configurable, add focused tests, and verify normal Atari operation before extending it. ESP32 SQLite operation and memory footprint remain unverified.
+- Next investigations: SD-backed SQLite VFS/locking/durability, internal heap versus PSRAM and flash measurements, bounded asynchronous query execution and result handles. Direct query and programmable execution services are design candidates, not available devices. Embedded Ruby and a small query library are later feasibility work.
+- Keep database work away from SIO timing-sensitive paths and interrupts. Prefer bounded queues, worker-owned connections, explicit cleanup, stable errors and measured resource budgets. Investigate existing device IDs and notification mechanisms before introducing new commands. Avoid unauthenticated remote execution or unrestricted database/file access.
+- Use the PC build/test path first and compile the selected ESP32 target before claiming hardware portability. Record exact commands, results and limitations; don't flash or upload filesystem images without explicit permission.
+- Work only in the authorized personal fork; never push to or open a pull request against the upstream project unless specifically authorized. Do not commit/push or change external project tickets without explicit permission. Review the diff and preserve unrelated user changes.
+- Update the companion project's development log after substantial work when available; keep private context there instead of adding it to this public repository. Ask for clarification if design documents or the intended target are missing.
