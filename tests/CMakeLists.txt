@@ -2407,10 +2407,16 @@ if(FUJINET_TARGET STREQUAL "LYNX" AND NOT WIN32)
   add_test(NAME lynx_disk_tests COMMAND lynx_disk_tests)
 endif()
 
-if(FUJINET_TARGET STREQUAL "ATARI")
-    add_executable(database_tests DatabaseTests.cpp)
+if(TARGET fuji_database)
+    add_executable(database_tests DatabaseTests.cpp ConsoleTests.cpp)
     target_include_directories(database_tests PRIVATE ${CMAKE_SOURCE_DIR}/components_pc)
     target_link_libraries(database_tests PRIVATE fuji_database)
     add_test(NAME database_tests COMMAND database_tests)
     set_tests_properties(database_tests PROPERTIES TIMEOUT 30)
+endif()
+
+if(FUJINET_TARGET STREQUAL "ATARI" AND UNIX AND Python3_EXECUTABLE)
+    add_test(NAME sio_receive_tests COMMAND ${Python3_EXECUTABLE}
+        ${CMAKE_CURRENT_SOURCE_DIR}/sio_receive.py $<TARGET_FILE:fujinet>)
+    set_tests_properties(sio_receive_tests PROPERTIES TIMEOUT 20)
 endif()

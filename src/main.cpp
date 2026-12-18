@@ -16,9 +16,8 @@
 #include "debug.h"
 #include "bus.h"
 #include "device.h"
-#if defined(BUILD_ATARI) && !defined(ESP_PLATFORM)
+#ifdef FN_ENABLE_DATABASE
 #include "sio/sioDatabase.h"
-#include <cstdlib>
 #endif
 #ifdef ESP_PLATFORM
   #include "keys.h"
@@ -313,13 +312,8 @@ void main_setup(int argc, char *argv[])
 
     SYSTEM_BUS.addDevice(&sioV, FUJI_DEVICEID::VOICE); // P3:
 
-#ifndef ESP_PLATFORM
-    const char *demoPath = std::getenv("FUJINET_DEMO_DB");
-    if (demoPath && *demoPath && !SYSTEM_BUS.hasDevice(FUJI_DEVICEID::DATABASE))
-    {
-        static sioDatabase database(demoPath);
-        SYSTEM_BUS.addDevice(&database, FUJI_DEVICEID::DATABASE);
-    }
+#ifdef FN_ENABLE_DATABASE
+    sioDatabase::registerConfigured();
 #endif
 
     // Go setup SIO

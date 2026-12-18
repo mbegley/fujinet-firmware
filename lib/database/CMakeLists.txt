@@ -1,6 +1,9 @@
 add_library(fuji_database STATIC
     fnDatabase.cpp
     DatabaseService.cpp
+    ConsoleSession.cpp
+    DatabaseCatalog.cpp
+    ResultSnapshot.cpp
 )
 
 target_include_directories(fuji_database PUBLIC

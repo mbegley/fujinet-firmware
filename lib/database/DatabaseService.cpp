@@ -2,7 +2,12 @@
 #include <algorithm>
 
 DatabaseService::DatabaseService(const char *path, std::chrono::milliseconds idle)
-    : _path(path), _idle(idle), _worker(&DatabaseService::run, this)
+    : DatabaseService(path, nullptr, idle)
+{
+}
+
+DatabaseService::DatabaseService(const char *path, std::unique_ptr<ConsoleSession> console, std::chrono::milliseconds idle)
+    : _path(path ? path : ""), _idle(idle), _console(std::move(console)), _worker(&DatabaseService::run, this)
 {
 }
 
@@ -16,6 +21,8 @@ void DatabaseService::shutdown()
     {
         std::lock_guard lock(_mutex);
         _stop = true;
+        if (_console)
+            _console->interrupt();
         cancel();
     }
     if (_worker.joinable())
@@ -30,7 +37,7 @@ void DatabaseService::touch()
 success_is_true DatabaseService::open(std::string_view name)
 {
     std::lock_guard lock(_mutex);
-    if (_stop || name != "demo")
+    if (_stop || _path.empty() || name != "demo")
         RETURN_ERROR_AS_FALSE();
     if (_status.state == State::Closed)
     {
@@ -224,16 +231,67 @@ int DatabaseService::append(Scan &scan, const uint8_t *data, size_t length)
     return current(scan) ? SQLITE_OK : SQLITE_INTERRUPT;
 }
 
+success_is_true DatabaseService::abortRequest(ConsoleSession::Bytes identity)
+{
+    std::lock_guard lock(_mutex);
+    if (_stop || !_console)
+        RETURN_ERROR_AS_FALSE();
+    return _console->abortRequest(identity);
+}
+
+success_is_true DatabaseService::submit(ConsoleSession::Bytes request)
+{
+    std::lock_guard lock(_mutex);
+    if (_stop || !_console || _console->submit(request).is_error())
+        RETURN_ERROR_AS_FALSE();
+    _changed.notify_one();
+    RETURN_SUCCESS_AS_TRUE();
+}
+
+success_is_true DatabaseService::inspect(ConsoleSession::Status &status)
+{
+    std::lock_guard lock(_mutex);
+    if (_stop || !_console)
+        RETURN_ERROR_AS_FALSE();
+    status = _console->status();
+    RETURN_SUCCESS_AS_TRUE();
+}
+
+success_is_true DatabaseService::page(uint16_t number, std::array<uint8_t, 256> &data)
+{
+    std::lock_guard lock(_mutex);
+    if (_stop || !_console)
+        RETURN_ERROR_AS_FALSE();
+    return _console->page(number, data);
+}
+
 void DatabaseService::run()
 {
     fnDatabase db;
     std::unique_lock lock(_mutex);
     while (!_stop)
     {
+        if (_console && _console->pending())
+        {
+            lock.unlock();
+            _console->process();
+            lock.lock();
+            _console->deliver();
+            continue;
+        }
+        auto expiry = _console ? _console->expiry() : Clock::time_point::max();
+        if (Clock::now() >= expiry)
+        {
+            _console->expire();
+            lock.unlock();
+            _console->clear();
+            lock.lock();
+            continue;
+        }
         State state = _status.state;
         if (state == State::Closed || _status.error == Error::Cleanup)
         {
-            _changed.wait(lock);
+            _changed.wait_until(lock, expiry);
             continue;
         }
         if (state != State::Opening && state != State::Closing && !_pending)
@@ -241,7 +299,7 @@ void DatabaseService::run()
             if (Clock::now() >= _expires)
                 cancel();
             else
-                _changed.wait_until(lock, Clock::time_point(_expires));
+                _changed.wait_until(lock, std::min(expiry, _expires));
             continue;
         }
 
@@ -277,4 +335,6 @@ void DatabaseService::run()
         }
     }
     lock.unlock();
+    if (_console)
+        _console->clear();
 }

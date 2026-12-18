@@ -927,7 +927,8 @@ do_pclink(uchar devno, fujiCommandID_t ccom, uchar caux1, uchar caux2)
                         device[cunit].status.stat |= 0x02;
                         Debug_printf("PARBLK CRC error\n");
                         device[cunit].status.err = 143;
-                        goto complete;
+                        pclink_ack(devno, cunit, 'E');
+                        goto exit;
                 }
 
         Debug_printf("PARBLK size %d, dump: ", (int)parsize);
@@ -1180,7 +1181,8 @@ do_pclink(uchar devno, fujiCommandID_t ccom, uchar caux1, uchar caux2)
                         Debug_printf("FWRITE: block CRC mismatch\n");
                         device[cunit].status.err = 143;
                         free(mem);
-                        goto complete;
+                        pclink_ack(devno, cunit, 'E');
+                        goto exit;
                 }
 
                 if (device[cunit].status.err == 1)

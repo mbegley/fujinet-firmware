@@ -1,6 +1,7 @@
 #pragma once
 
 #include "fnDatabase.h"
+#include "ConsoleSession.h"
 #include "global_types.h"
 #include <array>
 #include <chrono>
@@ -32,7 +33,13 @@ public:
     };
 
     explicit DatabaseService(const char *path, std::chrono::milliseconds idle = std::chrono::seconds(30));
+    DatabaseService(const char *path, std::unique_ptr<ConsoleSession> console,
+                    std::chrono::milliseconds idle = std::chrono::seconds(30));
     ~DatabaseService();
+    success_is_true abortRequest(ConsoleSession::Bytes identity);
+    success_is_true submit(ConsoleSession::Bytes request);
+    success_is_true inspect(ConsoleSession::Status &status);
+    success_is_true page(uint16_t number, std::array<uint8_t, 256> &data);
     success_is_true open(std::string_view name);
     success_is_true execute(uint16_t id, std::string_view sql);
     success_is_true read(uint16_t sequence, Chunk &out);
@@ -77,5 +84,6 @@ private:
     bool _pending = false;
     bool _finished = false;
     bool _stop = false;
+    std::unique_ptr<ConsoleSession> _console;
     std::thread _worker;
 };

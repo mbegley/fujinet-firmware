@@ -1,6 +1,32 @@
 #if defined(BUILD_ATARI) && !defined(ESP_PLATFORM)
 
 #include "sioDatabase.h"
+#include <cstdlib>
+#include <filesystem>
+
+void sioDatabase::registerConfigured()
+{
+    const char *demo = std::getenv("FUJINET_DEMO_DB");
+    const char *books = std::getenv("FUJINET_CONSOLE_DB");
+    if ((!demo || !*demo) && (!books || !*books))
+        return;
+    if (SYSTEM_BUS.hasDevice(FUJI_DEVICEID::DATABASE))
+        return;
+
+    std::unique_ptr<ConsoleSession> session;
+    if (books && *books)
+    {
+        const char *writes = std::getenv("FUJINET_CONSOLE_WRITES");
+        std::filesystem::path path(books);
+        auto access = ConsoleSession::Access::ReadOnly;
+        if (writes && std::string_view(writes) == "disposable" &&
+            path.is_absolute() && path.filename() == "books-demo.db")
+            access = ConsoleSession::Access::Disposable;
+        session = std::make_unique<ConsoleSession>(books, access, std::getenv("FUJINET_CONSOLE_ROOT"));
+    }
+    static sioDatabase database(demo, std::move(session));
+    SYSTEM_BUS.addDevice(&database, FUJI_DEVICEID::DATABASE);
+}
 
 void sioDatabase::sio_process(const FujiSIOPacket &packet)
 {
@@ -9,6 +35,10 @@ void sioDatabase::sio_process(const FujiSIOPacket &packet)
         Command command;
         void (sioDatabase::*handler)(const FujiSIOPacket &);
     } handlers[] = {
+        {Command::Abort, &sioDatabase::abortRequest},
+        {Command::Submit, &sioDatabase::submit},
+        {Command::Inspect, &sioDatabase::inspect},
+        {Command::Page, &sioDatabase::page},
         {Command::Open, &sioDatabase::receive},
         {Command::Execute, &sioDatabase::receive},
         {Command::Status, &sioDatabase::sio_status},
@@ -19,6 +49,49 @@ void sioDatabase::sio_process(const FujiSIOPacket &packet)
         if (entry.command == static_cast<Command>(packet.command()))
             return (this->*entry.handler)(packet);
     SYSTEM_BUS.transaction_error();
+}
+
+void sioDatabase::abortRequest(const FujiSIOPacket &packet)
+{
+    uint8_t identity[10];
+    if (packet.frame.aux12 != sizeof(identity))
+        return SYSTEM_BUS.transaction_error();
+    SYSTEM_BUS.transaction_accept(TRANS_STATE::WILL_GET);
+    if (SYSTEM_BUS.transaction_get(identity, sizeof(identity)).is_error() ||
+        _service.abortRequest(identity).is_error())
+        return SYSTEM_BUS.transaction_error();
+    SYSTEM_BUS.transaction_success();
+}
+
+void sioDatabase::submit(const FujiSIOPacket &packet)
+{
+    size_t length = packet.frame.aux12;
+    uint8_t data[512];
+    if (length < 13 || length > sizeof(data))
+        return SYSTEM_BUS.transaction_error();
+    SYSTEM_BUS.transaction_accept(TRANS_STATE::WILL_GET);
+    if (SYSTEM_BUS.transaction_get(data, length).is_error() ||
+        _service.submit({data, length}).is_error())
+        return SYSTEM_BUS.transaction_error();
+    SYSTEM_BUS.transaction_success();
+}
+
+void sioDatabase::inspect(const FujiSIOPacket &packet)
+{
+    ConsoleSession::Status status;
+    if (packet.frame.aux12 || _service.inspect(status).is_error())
+        return SYSTEM_BUS.transaction_error();
+    SYSTEM_BUS.transaction_accept(TRANS_STATE::NO_GET);
+    SYSTEM_BUS.transaction_send(&status, sizeof(status));
+}
+
+void sioDatabase::page(const FujiSIOPacket &packet)
+{
+    std::array<uint8_t, 256> data;
+    if (_service.page(packet.frame.aux12, data).is_error())
+        return SYSTEM_BUS.transaction_error();
+    SYSTEM_BUS.transaction_accept(TRANS_STATE::NO_GET);
+    SYSTEM_BUS.transaction_send(data.data(), data.size());
 }
 
 void sioDatabase::receive(const FujiSIOPacket &packet)
