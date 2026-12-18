@@ -26,9 +26,6 @@ uint16_t FujiSIOPacket::getParam(size_t index, size_t psize) const
 
 error_is_true FujiSIOPacket::setDataLength(const size_t len) const
 {
-    size_t rlen;
-
-
     assert(!_data.has_value());
 
 #ifndef ESP_PLATFORM
@@ -39,24 +36,17 @@ error_is_true FujiSIOPacket::setDataLength(const size_t len) const
 #endif /* ! ESP_PLATFORM */
 
     _data.emplace(len, 0);
-    rlen = SYSTEM_BUS.read(_data->data(), _data->size());
-    if (rlen != len)
-        _data->resize(rlen);
-
-    // Wait for checksum
-    while (SYSTEM_BUS.available() <= 0)
-        fnSystem.yield();
-    uint8_t ck_rcv = SYSTEM_BUS.read();
+    // Both reads use the channel timeout. Never accept a truncated frame.
+    uint8_t ck_rcv = 0;
+    if (SYSTEM_BUS.read(_data->data(), len) != len || SYSTEM_BUS.read(&ck_rcv, 1) != 1)
+        RETURN_ERROR_AS_TRUE();
 
     uint8_t ck_tst = sio_checksum(_data->data(), _data->size());
 
     fnSystem.delay_microseconds(DELAY_T4);
 
     if (ck_rcv != ck_tst)
-    {
-        SYSTEM_BUS._sio_error();
         RETURN_ERROR_AS_TRUE();
-    }
 
     SYSTEM_BUS._sio_ack();
 

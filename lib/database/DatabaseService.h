@@ -1,0 +1,81 @@
+#pragma once
+
+#include "fnDatabase.h"
+#include "global_types.h"
+#include <array>
+#include <chrono>
+#include <condition_variable>
+#include <mutex>
+#include <thread>
+#include <string>
+
+class DatabaseService
+{
+public:
+    enum class State : uint8_t { Closed, Opening, Idle, Busy, Ready, Done, Error, Closing };
+    enum class Error : uint8_t { None, Open, Query, Type, Limit, Encoding, Timeout, Cleanup };
+
+    struct Status
+    {
+        uint8_t version = 0;
+        State state = State::Closed;
+        Error error = Error::None;
+        uint8_t flags = 0;
+        u16le_t request{}, available{}, maximum{}, sqlite{}, sequence{}, reserved{};
+    };
+    static_assert(sizeof(Status) == 16);
+
+    struct Chunk
+    {
+        std::array<uint8_t, 256> bytes{};
+        size_t length = 0;
+    };
+
+    explicit DatabaseService(const char *path, std::chrono::milliseconds idle = std::chrono::seconds(30));
+    ~DatabaseService();
+    success_is_true open(std::string_view name);
+    success_is_true execute(uint16_t id, std::string_view sql);
+    success_is_true read(uint16_t sequence, Chunk &out);
+    Status status();
+    void close();
+    void shutdown();
+
+private:
+    using Clock = std::chrono::steady_clock;
+    struct Scan
+    {
+        DatabaseService &owner;
+        uint64_t epoch;
+        uint16_t request;
+        Clock::time_point deadline;
+        unsigned ticks = 0;
+        uint32_t total = 0;
+        Error error = Error::Query;
+    };
+
+    void run();
+    void touch();
+    void cancel();
+    void fail(Error error, int rc);
+    bool current(const Scan &scan) const;
+    static int progress(void *context);
+    static int row(void *context, sqlite3_stmt *stmt);
+    int append(Scan &scan, const uint8_t *data, size_t length);
+    void publish();
+
+    const std::string _path;
+    const Clock::duration _idle;
+    std::mutex _mutex;
+    std::condition_variable _changed;
+    Clock::time_point _expires{};
+    uint64_t _epoch = 0;
+    Status _status{};
+    std::array<Chunk, 4> _queue{};
+    size_t _head = 0;
+    size_t _count = 0;
+    Chunk _replay{};
+    bool _pending = false;
+    bool _finished = false;
+    bool _stop = false;
+    std::thread _worker;
+};

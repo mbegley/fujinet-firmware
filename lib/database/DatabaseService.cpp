@@ -1,0 +1,280 @@
+#include "DatabaseService.h"
+#include <algorithm>
+
+DatabaseService::DatabaseService(const char *path, std::chrono::milliseconds idle)
+    : _path(path), _idle(idle), _worker(&DatabaseService::run, this)
+{
+}
+
+DatabaseService::~DatabaseService()
+{
+    shutdown();
+}
+
+void DatabaseService::shutdown()
+{
+    {
+        std::lock_guard lock(_mutex);
+        _stop = true;
+        cancel();
+    }
+    if (_worker.joinable())
+        _worker.join();
+}
+
+void DatabaseService::touch()
+{
+    _expires = Clock::now() + _idle;
+}
+
+success_is_true DatabaseService::open(std::string_view name)
+{
+    std::lock_guard lock(_mutex);
+    if (_stop || name != "demo")
+        RETURN_ERROR_AS_FALSE();
+    if (_status.state == State::Closed)
+    {
+        ++_epoch;
+        _status.state = State::Opening;
+        _changed.notify_one();
+    }
+    else if (_status.state != State::Opening && _status.state != State::Idle)
+        RETURN_ERROR_AS_FALSE();
+    touch();
+    RETURN_SUCCESS_AS_TRUE();
+}
+
+success_is_true DatabaseService::execute(uint16_t id, std::string_view sql)
+{
+    std::lock_guard lock(_mutex);
+    if (!id || sql != fnDatabase::query || id < _status.request)
+        RETURN_ERROR_AS_FALSE();
+    // With exactly one allowed statement, equal IDs imply identical payloads.
+    if (id != _status.request)
+    {
+        if (_status.state != State::Idle && _status.state != State::Done)
+            RETURN_ERROR_AS_FALSE();
+        _status = {};
+        _status.state = State::Busy;
+        _status.request = id;
+        _replay.length = 0;
+        _pending = true;
+        _finished = false;
+        _changed.notify_one();
+    }
+    touch();
+    RETURN_SUCCESS_AS_TRUE();
+}
+
+DatabaseService::Status DatabaseService::status()
+{
+    std::lock_guard lock(_mutex);
+    touch();
+    Status snapshot = _status;
+    snapshot.maximum = 256;
+    return snapshot;
+}
+
+success_is_true DatabaseService::read(uint16_t sequence, Chunk &out)
+{
+    std::lock_guard lock(_mutex);
+    if (sequence == _status.sequence && _status.state == State::Ready)
+    {
+        // Commit the replay copy before the bus can lose the response.
+        _replay = _queue[_head];
+        _queue[_head].length = 0;
+        _head = (_head + 1) % _queue.size();
+        --_count;
+        _status.sequence = sequence + 1;
+        publish();
+        _changed.notify_one();
+    }
+    else if (!_replay.length || sequence + 1 != _status.sequence)
+        RETURN_ERROR_AS_FALSE();
+    out = _replay;
+    touch();
+    RETURN_SUCCESS_AS_TRUE();
+}
+
+void DatabaseService::publish()
+{
+    size_t bytes = _count ? _queue[_head].length : 0;
+    if (!_finished && bytes < 256)
+        bytes = 0;
+    _status.available = bytes;
+    _status.flags = (_finished ? 1 : 0) | (bytes ? 2 : 0);
+    _status.state = bytes ? State::Ready : (_finished ? State::Done : State::Busy);
+}
+
+void DatabaseService::close()
+{
+    std::lock_guard lock(_mutex);
+    if (_status.state != State::Closed && _status.state != State::Closing)
+        cancel();
+}
+
+void DatabaseService::cancel()
+{
+    ++_epoch;
+    _status = {};
+    _status.state = State::Closing;
+    _pending = false;
+    _finished = false;
+    _count = 0;
+    _replay.length = 0;
+    _changed.notify_one();
+}
+
+void DatabaseService::fail(Error error, int rc)
+{
+    uint16_t request = _status.request;
+    _status = {};
+    _status.request = request;
+    _status.state = State::Error;
+    _status.error = error;
+    _status.sqlite = static_cast<uint16_t>(rc);
+    _count = 0;
+    _replay.length = 0;
+}
+
+bool DatabaseService::current(const Scan &scan) const
+{
+    return _epoch == scan.epoch && _status.request == scan.request;
+}
+
+int DatabaseService::progress(void *context)
+{
+    auto &scan = *static_cast<Scan *>(context);
+    std::lock_guard lock(scan.owner._mutex);
+    if (!scan.owner.current(scan))
+        return 1;
+    if (++scan.ticks >= 10000 || Clock::now() >= scan.deadline)
+    {
+        scan.error = Error::Timeout;
+        return 1;
+    }
+    return 0;
+}
+
+int DatabaseService::row(void *context, sqlite3_stmt *stmt)
+{
+    auto &scan = *static_cast<Scan *>(context);
+    int type = sqlite3_column_type(stmt, 0);
+    if (type != SQLITE_TEXT && type != SQLITE_NULL)
+    {
+        scan.error = Error::Type;
+        return SQLITE_MISMATCH;
+    }
+    const auto *text = sqlite3_column_text(stmt, 0);
+    if (type == SQLITE_TEXT && !text)
+        return SQLITE_NOMEM;
+    size_t length = sqlite3_column_bytes(stmt, 0);
+    if (length > 4096 || scan.total + length + 2 > 65536)
+    {
+        scan.error = Error::Limit;
+        return SQLITE_TOOBIG;
+    }
+    for (size_t i = 0; i < length; ++i)
+        if (text[i] < 32 || text[i] > 126)
+        {
+            scan.error = Error::Encoding;
+            return SQLITE_MISMATCH;
+        }
+    scan.total += length + 2;
+    u16le_t prefix{};
+    prefix = type == SQLITE_NULL ? 0xffff : static_cast<uint16_t>(length);
+    int rc = scan.owner.append(scan, prefix.bytes, sizeof(prefix));
+    return rc == SQLITE_OK ? scan.owner.append(scan, text, length) : rc;
+}
+
+int DatabaseService::append(Scan &scan, const uint8_t *data, size_t length)
+{
+    std::unique_lock lock(_mutex);
+    while (length && current(scan))
+    {
+        auto now = Clock::now();
+        if (now >= scan.deadline)
+        {
+            scan.error = Error::Timeout;
+            return SQLITE_INTERRUPT;
+        }
+        size_t tail = (_head + _count + _queue.size() - 1) % _queue.size();
+        if (!_count || _queue[tail].length == 256)
+        {
+            if (_count == _queue.size())
+            {
+                if (now >= _expires)
+                    cancel();
+                else
+                    _changed.wait_until(lock, Clock::time_point(_expires));
+                scan.deadline += Clock::now() - now;
+                continue;
+            }
+            tail = (_head + _count++) % _queue.size();
+            _queue[tail].length = 0;
+        }
+        Chunk &chunk = _queue[tail];
+        size_t n = std::min(length, chunk.bytes.size() - chunk.length);
+        std::copy_n(data, n, chunk.bytes.data() + chunk.length);
+        chunk.length += n;
+        data += n;
+        length -= n;
+        publish();
+    }
+    return current(scan) ? SQLITE_OK : SQLITE_INTERRUPT;
+}
+
+void DatabaseService::run()
+{
+    fnDatabase db;
+    std::unique_lock lock(_mutex);
+    while (!_stop)
+    {
+        State state = _status.state;
+        if (state == State::Closed || _status.error == Error::Cleanup)
+        {
+            _changed.wait(lock);
+            continue;
+        }
+        if (state != State::Opening && state != State::Closing && !_pending)
+        {
+            if (Clock::now() >= _expires)
+                cancel();
+            else
+                _changed.wait_until(lock, Clock::time_point(_expires));
+            continue;
+        }
+
+        Scan scan{*this, _epoch, _status.request, Clock::now() + std::chrono::seconds(2)};
+        _pending = false;
+        lock.unlock();
+        int rc;
+        if (state == State::Opening)
+            rc = db.open(_path.c_str());
+        else if (state == State::Closing)
+            rc = db.close();
+        else
+            rc = db.scan(progress, row, &scan);
+        lock.lock();
+
+        if (!current(scan))
+            continue;
+        if (state == State::Opening || state == State::Closing)
+        {
+            if (rc == SQLITE_OK)
+                _status.state = state == State::Opening ? State::Idle : State::Closed;
+            else
+                fail(state == State::Opening ? Error::Open : Error::Cleanup, rc);
+        }
+        else if (rc != SQLITE_OK)
+            fail(rc == SQLITE_TOOBIG ? Error::Limit : scan.error, rc);
+        else if (Clock::now() >= scan.deadline)
+            fail(Error::Timeout, SQLITE_INTERRUPT);
+        else
+        {
+            _finished = true;
+            publish();
+        }
+    }
+    lock.unlock();
+}

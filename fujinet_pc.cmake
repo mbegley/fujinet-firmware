@@ -470,6 +470,7 @@ if(FUJINET_TARGET STREQUAL "ATARI")
     lib/device/sio/netstream.h lib/device/sio/netstream.cpp
     lib/device/sio/voice.h lib/device/sio/voice.cpp
     lib/device/sio/sioClock.h lib/device/sio/sioClock.cpp
+    lib/device/sio/sioDatabase.cpp
     lib/device/sio/siocpm.h lib/device/sio/siocpm.cpp
     lib/device/sio/pclink.h lib/device/sio/pclink.cpp
     lib/device/sio/modem.h lib/device/sio/modem.cpp
@@ -914,14 +915,11 @@ add_subdirectory(components_pc/libssh)
 # https://github.com/sahlberg/libnfs
 add_subdirectory(components_pc/libnfs)
 
-# SQLite
-# https://www.sqlite.org/
-add_subdirectory(lib/sqlite)
-target_link_libraries(fujinet fuji_sqlite)
-
-# Fuji database service
-add_subdirectory(lib/database)
-target_link_libraries(fujinet fuji_database)
+if(FUJINET_TARGET STREQUAL "ATARI")
+    add_subdirectory(lib/sqlite)
+    add_subdirectory(lib/database)
+    target_link_libraries(fujinet fuji_database)
+endif()
 
 # Gumbo (pure-C HTML5 parser) backing components/gumbo-query (CSS selectors) for FNHTML.
 file(GLOB GUMBO_SOURCES ${CMAKE_SOURCE_DIR}/components/gumbo/*.c)

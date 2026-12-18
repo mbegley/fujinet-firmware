@@ -1,9 +1,11 @@
 add_library(fuji_database STATIC
     fnDatabase.cpp
+    DatabaseService.cpp
 )
 
 target_include_directories(fuji_database PUBLIC
     ${CMAKE_CURRENT_SOURCE_DIR}
+    ${CMAKE_SOURCE_DIR}/include
 )
 
 target_link_libraries(fuji_database PUBLIC

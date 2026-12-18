@@ -38,6 +38,7 @@ typedef enum class FUJI_DEVICEID : uint8_t {
   PCLINK       = 0x6F,
   NETWORK      = 0x71,
   NETWORK_LAST = 0x78,
+  DATABASE     = 0x79,
   MIDI         = 0x99,
   DBC          = 0xFF,
 #endif /* BUILD_ADAM */

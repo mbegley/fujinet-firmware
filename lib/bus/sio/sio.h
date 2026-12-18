@@ -240,6 +240,7 @@ public:
     void shutdown();
 
     void addDevice(virtualDevice *pDevice, fujiDeviceID_t device_id) override;
+    bool hasDevice(fujiDeviceID_t id) { return _daisyChain.deviceWithFujiID(id) != nullptr; }
 
     int getBaudrate();                                          // Gets current SIO baud rate setting
     int getCurrentBaudrate();                                   // Gets current I/O channel baud rate
