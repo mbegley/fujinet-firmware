@@ -76,6 +76,11 @@ TEST_CASE("Console retries, seek, replacement and session fencing")
     auto b = c.query("SELECT 2.3,NULL,'',x'aa'", "b");
     CHECK(c.session.submit(stale).is_error());
     CHECK(c.send('N', a.handle).index == 2);
+    CHECK((a.capabilities & 8) != 0);
+    CHECK(c.send('G', a.handle, {1,0}).index == 2);
+    CHECK(c.send('G', a.handle, {0,0}).error == Error::Object);
+    CHECK(c.send('G', a.handle).error == Error::Request);
+    CHECK(c.send('R', a.handle).index == 2);
     auto conflict = c.frame;
     conflict[10] = 'B';
     CHECK(c.session.submit(conflict).is_error());
@@ -281,4 +286,139 @@ TEST_CASE("Worker expiry fences stale requests and rolls back an unfinished tran
     CHECK(status.nonce != nonce);
     CHECK(service.submit(frame).is_error());
     CHECK(c.query("SELECT * FROM t").count == 3);
+}
+
+TEST_CASE("Console edits are shared by handle, while read-only connections cannot save")
+{
+    Console c;
+    auto r = c.query("SELECT id,x FROM t ORDER BY id");
+    REQUIRE((r.capabilities & 16) != 0);
+    CHECK(c.send('W', r.handle, {2,0,1,1,'T',1,0,'z'}).index == 2);
+    CHECK(c.send('W', r.handle, {1,0,1,1,'I',1,0,'x'}).error == Error::Request);
+    CHECK(c.send('W', r.handle, {1,0,1,1,'T',2,0,'z'}).error == Error::Request);
+    CHECK(c.send('W', r.handle, {1,0,1,0,'I',1,0,'3'}).error == Error::Object);
+    CHECK(c.send('R', r.handle).index == 2);
+    std::array<uint8_t, 256> page{};
+    REQUIRE(c.session.page(0, page).is_success());
+    CHECK(page[7] == 'z');
+    CHECK(c.send('V', r.handle, {0,0}).error == Error::Request);
+    CHECK(c.send('G', r.handle, {1,0}).index == 2);
+}
+
+TEST_CASE("Console save uses the source key and preserves edits after rollback")
+{
+    Console c(ConsoleSession::Access::Disposable);
+    auto r = c.query("SELECT x FROM t WHERE id>:v ORDER BY id DESC", "r", {1,'v','I',1,0,'1'});
+    REQUIRE(r.count == 2);
+    auto edit = [&](uint8_t pos, uint8_t ch) {
+        CHECK(c.send('W', r.handle, {pos,0,0,0,'T',1,0,ch}).state == State::Complete);
+    };
+    auto stored = [&](char ch) {
+        auto q = c.query("SELECT x FROM t WHERE id=3", "verify");
+        REQUIRE(c.send('R', q.handle).state == State::Complete);
+        std::array<uint8_t, 256> page{};
+        REQUIRE(c.session.page(0, page).is_success());
+        CHECK(page[3] == ch);
+    };
+    edit(1, 'd');
+    edit(2, 'e');
+    stored('c');
+    REQUIRE(c.query("BEGIN", "").state == State::Complete);
+    CHECK(c.send('V', r.handle, {1,0}).error == Error::Request);
+    REQUIRE(c.query("ROLLBACK", "").state == State::Complete);
+    REQUIRE(c.query("UPDATE t SET x='q' WHERE id=2", "").state == State::Complete);
+    CHECK(c.send('V', r.handle, {0,0}).error == Error::Object);
+    stored('c');
+    REQUIRE(c.send('V', r.handle, {1,0}).state == State::Complete);
+    stored('d');
+    edit(1, 'f');
+    edit(1, 'd');
+    REQUIRE(c.send('V', r.handle, {1,0}).state == State::Complete);
+    std::array<uint8_t, 256> count{};
+    REQUIRE(c.session.page(0, count).is_success());
+    CHECK(count[0] == 0);
+    REQUIRE(c.query("DROP TABLE t", "").state == State::Complete);
+    CHECK(c.send('V', r.handle, {0,0}).error == Error::Object);
+}
+
+TEST_CASE("Console rejects updates through ambiguous projections")
+{
+    Console c(ConsoleSession::Access::Disposable);
+    for (auto sql : {"SELECT DISTINCT x FROM t", "SELECT x FROM t UNION SELECT x FROM t",
+                     "SELECT x FROM t JOIN (SELECT 1)", "SELECT upper(x) AS x FROM t",
+                     "SELECT x FROM t GROUP BY x", "SELECT x FROM t JOIN t AS other USING(x)"})
+    {
+        auto r = c.query(sql);
+        REQUIRE(r.state == State::Complete);
+        REQUIRE(c.send('W', r.handle, {1,0,0,0,'T',1,0,'z'}).state == State::Complete);
+        CHECK(c.send('V', r.handle, {0,0}).error == Error::Object);
+    }
+}
+
+TEST_CASE("Joined edits track hidden keys, column aliases and shared sources")
+{
+    Console c(ConsoleSession::Access::Disposable);
+    REQUIRE(c.query("CREATE TABLE u(k INTEGER PRIMARY KEY, t_id INTEGER, label TEXT NOT NULL)", "").state == State::Complete);
+    REQUIRE(c.query("INSERT INTO u VALUES (20,1,'p'), (30,1,'q'), (40,2,'r')", "").state == State::Complete);
+    auto r = c.query("SELECT a.label AS x, b.x AS label FROM u AS a INNER JOIN t b ON b.id=a.t_id "
+                     "WHERE a.k>:n ORDER BY a.k DESC", "r", {1,'n','I',1,0,'0'});
+    REQUIRE(r.count == 3);
+    auto edit = [&](uint8_t index, uint8_t field, uint8_t value) {
+        CHECK(c.send('W', r.handle, {index,0,0,field,'T',1,0,value}).state == State::Complete);
+    };
+    auto check = [&](uint16_t handle, uint8_t row, char left, char right) {
+        REQUIRE(c.send('G', handle, {row,0}).state == State::Complete);
+        std::array<uint8_t, 256> page{};
+        REQUIRE(c.session.page(0, page).is_success());
+        CHECK(page[3] == left);
+        CHECK(page[7] == right);
+    };
+    edit(2, 0, 'Q');
+    edit(2, 1, 'A');
+    edit(3, 1, 'X');
+    CHECK(c.send('V', r.handle, {0,0}).error == Error::Object);
+    CHECK(c.send('V', r.handle, {2,0}).error == Error::Object);
+    check(c.query("SELECT u.label,t.x FROM u,t WHERE u.t_id=t.id AND u.k=30", "verify").handle, 1, 'q', 'a');
+    edit(3, 1, 'A');
+    REQUIRE(c.send('V', r.handle, {0,0}).state == State::Complete);
+    check(r.handle, 3, 'p', 'A');
+    check(r.handle, 2, 'Q', 'A');
+    check(c.query("SELECT u.label,t.x FROM u,t WHERE u.t_id=t.id AND u.k=30", "verify").handle, 1, 'Q', 'A');
+    edit(3, 1, 'Z');
+    REQUIRE(c.query("UPDATE u SET t_id=2 WHERE k=20", "").state == State::Complete);
+    CHECK(c.send('V', r.handle, {3,0}).error == Error::Object);
+    check(r.handle, 3, 'p', 'Z');
+    check(c.query("SELECT u.label,t.x FROM u,t WHERE u.t_id=t.id AND u.k=30", "verify").handle, 1, 'Q', 'A');
+}
+
+TEST_CASE("Joined saves reject ambiguous sources and roll back both tables on failure")
+{
+    Console c(ConsoleSession::Access::Disposable);
+    REQUIRE(c.query("CREATE TABLE u(k INTEGER PRIMARY KEY, ref INTEGER, label TEXT NOT NULL)", "").state == State::Complete);
+    REQUIRE(c.query("INSERT INTO u VALUES (10,1,'p')", "").state == State::Complete);
+    for (auto sql : {"SELECT t.x FROM t LEFT JOIN u ON t.id=u.ref",
+                     "SELECT t.x,t.x AS other FROM t JOIN u ON t.id=u.ref",
+                     "SELECT t.x FROM t JOIN t AS b ON t.id=b.id",
+                     "SELECT upper(t.x) AS x FROM t JOIN u ON t.id=u.ref"})
+    {
+        auto q = c.query(sql);
+        REQUIRE(q.state == State::Complete);
+        REQUIRE(c.send('W', q.handle, {1,0,0,0,'T',1,0,'z'}).state == State::Complete);
+        CHECK(c.send('V', q.handle, {1,0}).error == Error::Object);
+    }
+    auto shortJoin = c.query("SELECT x,label FROM t JOIN u ON id=ref");
+    REQUIRE(c.send('W', shortJoin.handle, {1,0,0,1,'T',1,0,'q'}).state == State::Complete);
+    CHECK(c.send('V', shortJoin.handle, {1,0}).state == State::Complete);
+    auto r = c.query("SELECT t.x,u.label,u.ref FROM t,u WHERE t.id=u.ref");
+    REQUIRE(r.count == 1);
+    CHECK(c.send('W', r.handle, {1,0,0,2,'I',1,0,'2'}).error == Error::Object);
+    REQUIRE(c.send('W', r.handle, {1,0,0,0,'T',1,0,'Z',1,'N',0,0}).state == State::Complete);
+    CHECK(c.send('V', r.handle, {1,0}).error == Error::SQL);
+    auto q = c.query("SELECT x FROM t WHERE id=1", "verify");
+    REQUIRE(c.send('R', q.handle).state == State::Complete);
+    std::array<uint8_t, 256> page{};
+    REQUIRE(c.session.page(0, page).is_success());
+    CHECK(page[3] == 'a');
+    REQUIRE(c.send('W', r.handle, {1,0,0,1,'T',1,0,'P'}).state == State::Complete);
+    CHECK(c.send('V', r.handle, {1,0}).state == State::Complete);
 }

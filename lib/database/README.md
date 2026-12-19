@@ -33,3 +33,13 @@ The v1 session serves indexed pages of its last outcome. Retransmit the identica
 operation ID and bytes after a lost reply. A reset invalidates handles, discards
 snapshots and rolls back open transactions. Reconcile uncertain commits before
 resubmitting after reset. The spool quota does not cap SQLite internal allocations.
+
+Console edits are local to a snapshot. The PC build enables SQLite column-origin
+metadata. For direct projections from one table or a simple two-table inner join,
+the service tracks one integer key per source without exposing extra columns.
+Joined saves recheck the relationship, merge changes to shared records and refresh
+matching rows in the same snapshot only after commit. Each snapshot limits
+its in-memory overlay to 256 KiB of encoded payload in addition to the file spool, key vector and container overhead.
+A save checks the previous projected values under a write lock and commits only
+dirty fields. A failed save retains pending edits. Finish explicit transactions
+before saving and repeat the query after changing the schema.

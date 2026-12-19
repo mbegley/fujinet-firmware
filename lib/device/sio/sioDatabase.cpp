@@ -1,6 +1,7 @@
 #if defined(BUILD_ATARI) && !defined(ESP_PLATFORM)
 
 #include "sioDatabase.h"
+#include "debug.h"
 #include <cstdlib>
 #include <filesystem>
 
@@ -8,6 +9,9 @@ void sioDatabase::registerConfigured()
 {
     const char *demo = std::getenv("FUJINET_DEMO_DB");
     const char *books = std::getenv("FUJINET_CONSOLE_DB");
+    const char *writes = std::getenv("FUJINET_CONSOLE_WRITES");
+    if (writes && *writes && (!books || !*books))
+        Debug_println("Database writes disabled: console database missing");
     if ((!demo || !*demo) && (!books || !*books))
         return;
     if (SYSTEM_BUS.hasDevice(FUJI_DEVICEID::DATABASE))
@@ -16,12 +20,13 @@ void sioDatabase::registerConfigured()
     std::unique_ptr<ConsoleSession> session;
     if (books && *books)
     {
-        const char *writes = std::getenv("FUJINET_CONSOLE_WRITES");
         std::filesystem::path path(books);
         auto access = ConsoleSession::Access::ReadOnly;
         if (writes && std::string_view(writes) == "disposable" &&
             path.is_absolute() && path.filename() == "books-demo.db")
             access = ConsoleSession::Access::Disposable;
+        else if (writes && *writes)
+            Debug_println("Database writes disabled: check mode and disposable database path");
         session = std::make_unique<ConsoleSession>(books, access, std::getenv("FUJINET_CONSOLE_ROOT"));
     }
     static sioDatabase database(demo, std::move(session));

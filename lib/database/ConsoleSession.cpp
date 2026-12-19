@@ -32,7 +32,9 @@ success_is_true field(ByteBuffer &out, char tag, std::string_view value)
     RETURN_SUCCESS_AS_TRUE();
 }
 
-int encode(sqlite3_stmt *stmt, int i, ByteBuffer &row)
+}
+
+int ConsoleSession::encode(sqlite3_stmt *stmt, int i, ByteBuffer &row)
 {
     int type = sqlite3_column_type(stmt, i);
     if (type == SQLITE_NULL)
@@ -44,7 +46,6 @@ int encode(sqlite3_stmt *stmt, int i, ByteBuffer &row)
         return SQLITE_NOMEM;
     char tag = type == SQLITE_BLOB ? 'B' : type == SQLITE_TEXT ? 'T' : type == SQLITE_INTEGER ? 'I' : 'F';
     return field(row, tag, {data ? data : "", static_cast<size_t>(size)}).is_success() ? SQLITE_OK : SQLITE_TOOBIG;
-}
 }
 
 ConsoleSession::ConsoleSession(const char *path, Access access, const char *root, Clock::duration idle)
@@ -213,7 +214,11 @@ void ConsoleSession::navigate(char op, uint16_t handle, Bytes body)
         return fail(Error::Object, "Unknown result");
     auto &result = **slot;
     describe(result);
-    if (body.size() != (op == 'J' ? 2 : 0))
+    if (op == 'W' && body.size() >= 7)
+        return edit(result, word(body), body.subspan(2));
+    if (op == 'V' && body.size() == 2)
+        return save(result, word(body));
+    if (body.size() != ((op == 'J' || op == 'G') ? 2 : 0))
         return fail(Error::Request, "Invalid argument");
     if (op == 'D')
     {
@@ -227,14 +232,20 @@ void ConsoleSession::navigate(char op, uint16_t handle, Bytes body)
     case 'L': position = result.count; break;
     case 'N': ++position; break;
     case 'B': if (position) --position; break;
+    case 'G':
     case 'J': position = word(body); break;
     case 'R': break;
     default: return fail(Error::Request, "Unknown operation");
     }
     if (!position || position > result.count)
         return fail(Error::Object, result.count ? "Index out of range" : "Empty result");
-    if (result.seek(position, _output).is_error())
+    auto it = result.edits.find(position);
+    if (it != result.edits.end())
+        _output = it->second.pending.empty() ? it->second.saved : it->second.pending;
+    else if (result.readRow(position, _output).is_error())
         return fail(Error::Storage, "Cannot read snapshot");
+    if (op != 'G')
+        result.index = position;
     describe(result);
 }
 
@@ -299,6 +310,8 @@ int ConsoleSession::connect()
     int rc = sqlite3_open_v2(file.c_str(), &_db, flags | SQLITE_OPEN_NOFOLLOW, nullptr);
     if (rc == SQLITE_OK && _access == Access::Disposable)
         rc = sqlite3_exec(_db, "PRAGMA max_page_count=2048", nullptr, nullptr, nullptr);
+    if (rc == SQLITE_OK)
+        rc = sqlite3_db_config(_db, SQLITE_DBCONFIG_ENABLE_FKEY, 1, nullptr);
     if (rc == SQLITE_OK)
         rc = sqlite3_busy_timeout(_db, 100);
     if (rc == SQLITE_OK)
@@ -408,13 +421,17 @@ void ConsoleSession::execute(Bytes body)
     {
         if (!sqlite3_stmt_readonly(raw))
             return fail(Error::Request, "RETURNING is unavailable");
-        return materialize(raw, name);
+        return materialize(raw, name, body.subspan(2 + size));
     }
     if (!name.empty() || _access != Access::Disposable)
         return fail(Error::Request, "Expected a row query");
     rc = sqlite3_step(raw);
     if (rc != SQLITE_DONE)
         return sqlError(rc);
+    if (_mutation == -1)
+        for (auto &item : _objects)
+            if (item && item->database == _database)
+                item->sources.clear();
     auto changes = sqlite3_changes64(_db);
     bool inserted = _mutation == SQLITE_INSERT && _inserted && changes &&
                     sqlite3_last_insert_rowid(_db) == _rowid;
@@ -423,7 +440,7 @@ void ConsoleSession::execute(Bytes body)
         fail(Error::Quota, "Summary too large");
 }
 
-void ConsoleSession::materialize(sqlite3_stmt *stmt, std::string_view name)
+void ConsoleSession::materialize(sqlite3_stmt *stmt, std::string_view name, Bytes params)
 {
     auto slot = _objects.end();
     size_t used = 0;
@@ -455,6 +472,10 @@ void ConsoleSession::materialize(sqlite3_stmt *stmt, std::string_view name)
         if (labelBytes > 256 || field(_output, 'T', label).is_error())
             return fail(Error::Quota, "Labels too long");
     }
+    std::unique_ptr<sqlite3_stmt, decltype(&sqlite3_finalize)> keyed(
+        name.empty() ? nullptr : withKey(stmt, *result, params), sqlite3_finalize);
+    if (keyed)
+        stmt = keyed.get();
     int rc;
     ByteBuffer row;
     while ((rc = sqlite3_step(stmt)) == SQLITE_ROW)
@@ -463,6 +484,18 @@ void ConsoleSession::materialize(sqlite3_stmt *stmt, std::string_view name)
             return sqlError(SQLITE_INTERRUPT);
         if (result->count >= 4096)
             return fail(Error::Quota, "Limit 4096 rows");
+        if (keyed)
+        {
+            for (size_t i = 0; i < result->sources.size(); ++i)
+            {
+                if (sqlite3_column_type(stmt, columns + i) != SQLITE_INTEGER)
+                {
+                    result->sources.clear();
+                    break;
+                }
+                result->sources[i].keys.push_back(sqlite3_column_int64(stmt, columns + i));
+            }
+        }
         row.clear();
         for (int i = 0; i < columns; ++i)
         {
@@ -477,8 +510,9 @@ void ConsoleSession::materialize(sqlite3_stmt *stmt, std::string_view name)
     }
     if (rc != SQLITE_DONE)
         return sqlError(rc);
-    if (result->count && result->seek(1, row).is_error())
+    if (result->count && result->readRow(1, row).is_error())
         return fail(Error::Storage, "Cannot finish snapshot");
+    result->index = result->count ? 1 : 0;
     result->handle = _outcome.id;
     describe(*result);
     *slot = std::move(result);

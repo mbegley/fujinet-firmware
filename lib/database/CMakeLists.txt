@@ -2,6 +2,7 @@ add_library(fuji_database STATIC
     fnDatabase.cpp
     DatabaseService.cpp
     ConsoleSession.cpp
+    ConsoleEdits.cpp
     DatabaseCatalog.cpp
     ResultSnapshot.cpp
 )

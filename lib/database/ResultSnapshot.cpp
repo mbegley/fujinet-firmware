@@ -16,7 +16,7 @@ success_is_true ResultSnapshot::append(const ByteBuffer &row)
     RETURN_SUCCESS_AS_TRUE();
 }
 
-success_is_true ResultSnapshot::seek(uint16_t position, ByteBuffer &row)
+success_is_true ResultSnapshot::readRow(uint16_t position, ByteBuffer &row)
 {
     long offset = 0;
     u16le_t length{};
@@ -29,6 +29,5 @@ success_is_true ResultSnapshot::seek(uint16_t position, ByteBuffer &row)
     row.resize(length);
     if (std::fread(row.data(), 1, row.size(), _rows.get()) != row.size())
         RETURN_ERROR_AS_FALSE();
-    index = position;
     RETURN_SUCCESS_AS_TRUE();
 }

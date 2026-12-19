@@ -8,6 +8,7 @@ target_include_directories(fuji_sqlite PUBLIC
 
 target_compile_definitions(fuji_sqlite PRIVATE
     SQLITE_THREADSAFE=1
+    SQLITE_ENABLE_COLUMN_METADATA
     SQLITE_OMIT_LOAD_EXTENSION
     SQLITE_TEMP_STORE=3
     SQLITE_DQS=0

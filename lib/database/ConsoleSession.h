@@ -1,6 +1,7 @@
 #pragma once
 
 #include "DatabaseCatalog.h"
+#include "ResultSnapshot.h"
 #include <array>
 #include <atomic>
 #include <chrono>
@@ -9,8 +10,6 @@
 #include <string>
 #include <string_view>
 #include <sqlite3.h>
-
-class ResultSnapshot;
 
 class ConsoleSession
 {
@@ -22,7 +21,7 @@ public:
     enum class Error : uint8_t { None, Request, SQL, Object, Quota, Interrupted, Storage };
     struct Status
     {
-        uint8_t version = 1, capabilities = 1;
+        uint8_t version = 1, capabilities = 1 | 8 | 16;
         State state = State::Idle;
         Error error = Error::None;
         std::array<uint8_t, 8> nonce{};
@@ -53,12 +52,20 @@ private:
     void execute(Bytes body);
     void manage(char op, std::string_view name);
     void navigate(char op, uint16_t handle, Bytes body);
+    static int encode(sqlite3_stmt *stmt, int i, ByteBuffer &row);
+    sqlite3_stmt *withKey(sqlite3_stmt *stmt, ResultSnapshot &result, Bytes params);
+    void edit(ResultSnapshot &result, uint16_t position, Bytes fields);
+    void save(ResultSnapshot &result, uint16_t position);
+    struct Write;
+    int saveRows(ResultSnapshot &result, uint16_t position, std::map<uint16_t, ResultSnapshot::Edit> &staged,
+                 size_t &bytes, uint16_t &count);
+    int persist(const ResultSnapshot &result, unsigned source, int64_t key, Write &write);
     void describe(const ResultSnapshot &result);
     void fail(Error error, std::string_view message, int code = 0);
     void sqlError(int code);
     int connect();
     int bind(sqlite3_stmt *statement, Bytes params);
-    void materialize(sqlite3_stmt *statement, std::string_view name);
+    void materialize(sqlite3_stmt *statement, std::string_view name, Bytes params);
     static int authorize(void *, int, const char *, const char *, const char *, const char *);
     static int progress(void *);
 
