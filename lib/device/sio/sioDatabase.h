@@ -14,7 +14,9 @@ public:
 
 private:
     enum class Command : uint8_t { Open = 'O', Execute = 'X', Status = 'S', Read = 'R', Close = 'C',
-                                   Abort = 'A', Submit = 'Q', Inspect = 'I', Page = 'P' };
+                                   Abort = 'A', Submit = 'Q', Inspect = 'I', Page = 'P',
+                                   Hello = 'H', Transfer = 'T', Poll = 'U', Fetch = 'Y', Confirm = 'K' };
+    void query(const FujiSIOPacket &packet);
     void abortRequest(const FujiSIOPacket &packet);
     void submit(const FujiSIOPacket &packet);
     void inspect(const FujiSIOPacket &packet);

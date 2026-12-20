@@ -265,12 +265,55 @@ success_is_true DatabaseService::page(uint16_t number, std::array<uint8_t, 256> 
     return _console->page(number, data);
 }
 
+void DatabaseService::configureQuery(const char *path, const char *root)
+{
+    std::lock_guard lock(_mutex);
+    if (!_query && path && *path)
+        _query = std::make_unique<QueryProtocol>(path, root);
+}
+
+success_is_true DatabaseService::queryWrite(char command, QueryProtocol::Bytes data)
+{
+    std::lock_guard lock(_mutex);
+    if (_stop || !_query)
+        RETURN_ERROR_AS_FALSE();
+    if (command == 'K')
+        return _query->acknowledge(data);
+    if (command != 'T' || _query->receive(data).is_error())
+        RETURN_ERROR_AS_FALSE();
+    _changed.notify_one();
+    RETURN_SUCCESS_AS_TRUE();
+}
+
+success_is_true DatabaseService::queryRead(char command, uint16_t aux, QueryProtocol::Frame &data, size_t &size)
+{
+    std::lock_guard lock(_mutex);
+    if (_stop || !_query)
+        RETURN_ERROR_AS_FALSE();
+    return _query->read(command, aux, data, size);
+}
+
 void DatabaseService::run()
 {
     fnDatabase db;
     std::unique_lock lock(_mutex);
     while (!_stop)
     {
+        if (_query && _query->pending())
+        {
+            lock.unlock();
+            _query->process(_console ? _console->spoolBytes() : 0);
+            lock.lock();
+            _query->deliver();
+        }
+        if (_query && Clock::now() >= _query->expiry())
+        {
+            _query->expire();
+            lock.unlock();
+            _query->clear();
+            lock.lock();
+            continue;
+        }
         if (_console && _console->pending())
         {
             lock.unlock();
@@ -288,6 +331,8 @@ void DatabaseService::run()
             lock.lock();
             continue;
         }
+        if (_query)
+            expiry = std::min(expiry, _query->expiry());
         State state = _status.state;
         if (state == State::Closed || _status.error == Error::Cleanup)
         {
@@ -335,6 +380,8 @@ void DatabaseService::run()
         }
     }
     lock.unlock();
+    if (_query)
+        _query->clear();
     if (_console)
         _console->clear();
 }

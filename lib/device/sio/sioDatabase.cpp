@@ -30,6 +30,7 @@ void sioDatabase::registerConfigured()
         session = std::make_unique<ConsoleSession>(books, access, std::getenv("FUJINET_CONSOLE_ROOT"));
     }
     static sioDatabase database(demo, std::move(session));
+    database._service.configureQuery(books, std::getenv("FUJINET_CONSOLE_ROOT"));
     SYSTEM_BUS.addDevice(&database, FUJI_DEVICEID::DATABASE);
 }
 
@@ -40,6 +41,11 @@ void sioDatabase::sio_process(const FujiSIOPacket &packet)
         Command command;
         void (sioDatabase::*handler)(const FujiSIOPacket &);
     } handlers[] = {
+        {Command::Hello, &sioDatabase::query},
+        {Command::Transfer, &sioDatabase::query},
+        {Command::Poll, &sioDatabase::query},
+        {Command::Fetch, &sioDatabase::query},
+        {Command::Confirm, &sioDatabase::query},
         {Command::Abort, &sioDatabase::abortRequest},
         {Command::Submit, &sioDatabase::submit},
         {Command::Inspect, &sioDatabase::inspect},
@@ -54,6 +60,29 @@ void sioDatabase::sio_process(const FujiSIOPacket &packet)
         if (entry.command == static_cast<Command>(packet.command()))
             return (this->*entry.handler)(packet);
     SYSTEM_BUS.transaction_error();
+}
+
+void sioDatabase::query(const FujiSIOPacket &packet)
+{
+    QueryProtocol::Frame data;
+    uint16_t aux = packet.frame.aux12;
+    char command = static_cast<char>(packet.command());
+    if (command == 'T' || command == 'K')
+    {
+        if (aux < 32 || aux > data.size() || (command == 'K' && aux != 32))
+            return SYSTEM_BUS.transaction_error();
+        SYSTEM_BUS.transaction_accept(TRANS_STATE::WILL_GET);
+        auto count = SYSTEM_BUS.transaction_get(data.data(), aux);
+        if (count.is_error() || static_cast<size_t>(count) != aux ||
+            _service.queryWrite(command, {data.data(), aux}).is_error())
+            return SYSTEM_BUS.transaction_error();
+        return SYSTEM_BUS.transaction_success();
+    }
+    size_t size = 0;
+    if (_service.queryRead(command, aux, data, size).is_error())
+        return SYSTEM_BUS.transaction_error();
+    SYSTEM_BUS.transaction_accept(TRANS_STATE::NO_GET);
+    SYSTEM_BUS.transaction_send(data.data(), size);
 }
 
 void sioDatabase::abortRequest(const FujiSIOPacket &packet)

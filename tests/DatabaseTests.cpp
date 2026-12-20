@@ -285,3 +285,109 @@ TEST_CASE("Fixed query refuses a view and a missing table")
         CHECK(waitFor(service, State::Error).error == Error::Query);
     }
 }
+
+TEST_CASE("Query protocol fences generations and preserves the last published row")
+{
+    Fixture fixture;
+    fixture.create("CREATE TABLE books(id INTEGER PRIMARY KEY);INSERT INTO books VALUES(1)");
+    QueryProtocol protocol(fixture.path.c_str(), nullptr);
+    using Operation = QueryProtocol::Operation;
+    using Frame = QueryProtocol::Frame;
+    Frame response{};
+    size_t length = 0;
+    REQUIRE(protocol.read('H', 0, response, length).is_success());
+    CHECK(length == 32);
+    CHECK(response[12] == 3);
+    QueryProtocol::Header header;
+    header.operation = Operation::Start;
+    header.slot = 8;
+    header.sequence = 1;
+    header.flags = 3;
+    std::copy_n(response.begin()+4, 8, header.session.begin());
+    auto send = [&](std::string_view body)
+    {
+        header.total = body.size();
+        header.size = body.size();
+        ByteBuffer frame(sizeof(header));
+        std::memcpy(frame.data(), &header, sizeof(header));
+        frame.insert(frame.end(), body.begin(), body.end());
+        REQUIRE(protocol.receive(frame).is_success());
+        REQUIRE(protocol.receive(frame).is_success());
+        REQUIRE(protocol.pending());
+        protocol.process(0);
+        protocol.deliver();
+        REQUIRE(protocol.receive(frame).is_success());
+        CHECK_FALSE(protocol.pending());
+        REQUIRE(protocol.read('U', header.slot, response, length).is_success());
+        CHECK(length == 64);
+        return frame;
+    };
+    auto start = send(std::string(8, 0));
+    CHECK(std::equal(header.session.begin(), header.session.end(), response.begin()+48));
+    std::copy_n(response.begin()+4, 8, header.session.begin());
+    header.slot = 0;
+    header.generation = 1;
+    header.operation = Operation::Open;
+    auto opened = send("\002books");
+    REQUIRE(response[30] == 2);
+    header.operation = Operation::Execute;
+    header.sequence = 2;
+    auto original = send("SELECT id,'a,b',NULL,'',x'ff',1.0 FROM books");
+    REQUIRE(response[30] == 2);
+    CHECK(protocol.receive(opened).is_error());
+    original.back() = 'X';
+    CHECK(protocol.receive(original).is_error());
+    REQUIRE(protocol.read('Y', 0, response, length).is_success());
+    CHECK(length == 256);
+    Frame first = response;
+    const std::string expected = "1,\"a,b\",\\N,\"\",\\BFF,1.0\x9b";
+    CHECK(std::equal(expected.begin(), expected.end(), reinterpret_cast<const char *>(first.data()+32)));
+    CHECK(protocol.read('Y', 1, response, length).is_error());
+    for (auto sql : {"DELETE FROM books", "BEGIN", "PRAGMA user_version", "ATTACH ':memory:' AS other",
+                     "SELECT 1;SELECT 2", "SELECT :param", "SELECT load_extension('test')",
+                     "WITH x AS (SELECT 1) UPDATE books SET id=2 RETURNING id",
+                     "SELECT zeroblob(4097)", "SELECT 1 FROM books,books,books WHERE",
+                     "WITH RECURSIVE x(y) AS (SELECT 0 UNION ALL SELECT y+1 FROM x) SELECT y FROM x"})
+    {
+        header.sequence = header.sequence + 1;
+        send(sql);
+        CHECK(response[30] == 3);
+        REQUIRE(protocol.read('Y', 0, response, length).is_success());
+        CHECK(first == response);
+    }
+    header.sequence = header.sequence + 1;
+    send("SELECT count(*) FROM books");
+    CHECK(response[30] == 2);
+    REQUIRE(protocol.read('Y', 0, response, length).is_success());
+    CHECK(response[32] == '1');
+    header.sequence = header.sequence + 1;
+    header.operation = Operation::Append;
+    auto prefix = send("SELECT ");
+    header.sequence = header.sequence + 1;
+    header.operation = Operation::Execute;
+    send("42");
+    CHECK(response[30] == 3);
+    header.offset = 7;
+    header.sequence = header.sequence + 1;
+    send("42");
+    CHECK(response[30] == 2);
+    REQUIRE(protocol.read('Y', 0, response, length).is_success());
+    CHECK(response[32] == '4');
+    CHECK(response[33] == '2');
+    protocol.expire();
+    protocol.clear();
+    CHECK(protocol.receive(prefix).is_error());
+    CHECK(protocol.read('Y', 0, response, length).is_error());
+    REQUIRE(protocol.read('U', 0, response, length).is_success());
+    CHECK(response[31] == 13);
+    REQUIRE(protocol.read('H', 0, response, length).is_success());
+    header = {};
+    header.operation = Operation::Start;
+    header.slot = 8;
+    header.sequence = 1;
+    header.flags = 3;
+    std::copy_n(response.begin()+4, 8, header.session.begin());
+    send(std::string(8, 0));
+    CHECK(protocol.receive(start).is_error());
+    CHECK(protocol.receive(opened).is_error());
+}

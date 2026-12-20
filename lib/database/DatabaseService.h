@@ -1,6 +1,7 @@
 #pragma once
 
 #include "fnDatabase.h"
+#include "QueryProtocol.h"
 #include "ConsoleSession.h"
 #include "global_types.h"
 #include <array>
@@ -36,6 +37,9 @@ public:
     DatabaseService(const char *path, std::unique_ptr<ConsoleSession> console,
                     std::chrono::milliseconds idle = std::chrono::seconds(30));
     ~DatabaseService();
+    void configureQuery(const char *path, const char *root);
+    success_is_true queryWrite(char command, QueryProtocol::Bytes data);
+    success_is_true queryRead(char command, uint16_t aux, QueryProtocol::Frame &data, size_t &size);
     success_is_true abortRequest(ConsoleSession::Bytes identity);
     success_is_true submit(ConsoleSession::Bytes request);
     success_is_true inspect(ConsoleSession::Status &status);
@@ -85,5 +89,6 @@ private:
     bool _finished = false;
     bool _stop = false;
     std::unique_ptr<ConsoleSession> _console;
+    std::unique_ptr<QueryProtocol> _query;
     std::thread _worker;
 };

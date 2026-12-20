@@ -46,6 +46,7 @@ public:
     void deliver();
     void clear();
     void expire();
+    size_t spoolBytes() const;
 
 private:
     void renew();

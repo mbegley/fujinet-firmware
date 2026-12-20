@@ -43,3 +43,21 @@ its in-memory overlay to 256 KiB of encoded payload in addition to the file spoo
 A save checks the previous projected values under a write lock and commits only
 dirty fields. A failed save retains pending edits. Finish explicit transactions
 before saving and repeat the query after changing the schema.
+
+## Read-only query service
+
+The same PC configuration that enables the console exposes the configured file as
+`books` to one independent v2 client. The connection always opens read-only, even
+in disposable console mode. Keep this service on a trusted private bus. Only
+configure a file suitable for disclosure to all clients. A conflicting managed
+`books` entry prevents opening the alias.
+
+Discovery and request exchange use H/T/U/Y/K. The service worker owns the query
+connection and snapshot. Only the first row is exposed in this revision. The
+previous row remains available after failed replacement. The maximum spool is
+1 MiB per candidate, with a combined limit of 6 MiB including the console and an
+old result during replacement. This does not bound SQLite working memory.
+
+`FUJINET_QUERY_IDLE_MINUTES` and `FUJINET_QUERY_UPLOAD_MINUTES` accept positive
+decimal minutes up to 65535. Defaults are 60 and 5. An incomplete server upload
+uses the shorter interval. These settings leave legacy clients unchanged.

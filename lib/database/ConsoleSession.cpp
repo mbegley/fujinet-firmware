@@ -440,6 +440,15 @@ void ConsoleSession::execute(Bytes body)
         fail(Error::Quota, "Summary too large");
 }
 
+size_t ConsoleSession::spoolBytes() const
+{
+    size_t total = 0;
+    for (const auto &object : _objects)
+        if (object)
+            total += object->used;
+    return total;
+}
+
 void ConsoleSession::materialize(sqlite3_stmt *stmt, std::string_view name, Bytes params)
 {
     auto slot = _objects.end();
