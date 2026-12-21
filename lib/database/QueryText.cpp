@@ -200,6 +200,10 @@ Error inspect(const ResultSnapshot *result, const QueryProjection &projection, C
         else if (property == 7 || (property >= 9 && property <= 11))
             allowed = "rc";
         break;
+    case 4:
+        if (property != 1 && property != 7)
+            return Error::Unsupported;
+        break;
     case 6:
         if (!property || property > 7)
             return Error::Unsupported;
@@ -213,14 +217,22 @@ Error inspect(const ResultSnapshot *result, const QueryProjection &projection, C
 
     auto number = [&](size_t value) { return scalar(response, std::to_string(value)); };
     auto unknown = [&]() { return scalar(response, "\\N"); };
+    if (category == 4)
+    {
+        if (property == 7)
+            return number(cursor.outcome);
+        return cursor.outcome && cursor.outcome != 4 ? number(cursor.outcome == 1) : unknown();
+    }
     if (category == 6)
     {
         switch (property)
         {
         case 1: return scalar(response, cursor.database);
         case 2: return number(cursor.state);
-        case 3: case 4: return number(0);
-        case 5: case 6: return number(1);
+        case 3: return number(0);
+        case 4: return number(cursor.transaction);
+        case 5: return number(!cursor.transaction);
+        case 6: return number((cursor.config & 2) != 0);
         case 7: return number(cursor.config);
         }
     }

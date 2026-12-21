@@ -39,10 +39,10 @@ std::string normalize(std::string_view value)
 
 }
 
-QueryProtocol::QueryProtocol(const char *path, const char *root, const char *archive)
+QueryProtocol::QueryProtocol(const char *path, const char *root, const char *archive, ReadQuery::Access access)
     : _cleanMinutes(idleSetting("FUJINET_QUERY_IDLE_MINUTES", 60)),
       _uploadMinutes(std::min(_cleanMinutes, idleSetting("FUJINET_QUERY_UPLOAD_MINUTES", 5))),
-      _path(path), _root(root ? root : ""), _archive(archive ? archive : ""),
+      _access(access), _path(path), _root(root ? root : ""), _archive(archive ? archive : ""),
       _challenge(freshToken())
 {
 }
@@ -74,6 +74,7 @@ void QueryProtocol::expire()
         _cleanup = idx;
         channel.expiry = Clock::time_point::max();
         channel.expired = true;
+        channel.unconfirmed = false;
         channel.open = false;
         channel.row.clear();
         channel.temporary.clear();
@@ -89,8 +90,10 @@ void QueryProtocol::Channel::clear()
 {
     query.close();
     config = 2;
-    sqlState = 0;
+    sqlState = sqlOutcome = 0;
+    confirmedClient = false;
     sqlCode = 0;
+    execution = {};
     projection.order.clear();
     candidate.clear();
     upload = {};
@@ -131,7 +134,7 @@ success_is_true QueryProtocol::receive(Bytes data)
         channel.touch();
         RETURN_SUCCESS_AS_TRUE();
     }
-    if (channel.busy)
+    if (channel.busy || channel.unconfirmed)
         RETURN_ERROR_AS_FALSE();
     if (start)
     {
@@ -143,7 +146,7 @@ success_is_true QueryProtocol::receive(Bytes data)
     {
         if (header.session != _session || _session == Token{} || !header.sequence || !header.generation)
             RETURN_ERROR_AS_FALSE();
-        if (header.operation == Operation::Open)
+        if (header.operation == Operation::Open || header.operation == Operation::OpenConfirmed)
         {
             if (channel.open || header.generation != channel.request.generation + 1 || header.sequence != 1)
                 RETURN_ERROR_AS_FALSE();
@@ -171,6 +174,7 @@ success_is_true QueryProtocol::acknowledge(Bytes data)
         std::memcmp(data.data(), &channel.request, 20) ||
         std::any_of(data.begin()+20, data.begin()+30, [](uint8_t byte){ return byte != 0; }))
         RETURN_ERROR_AS_FALSE();
+    channel.unconfirmed = false;
     channel.touch();
     RETURN_SUCCESS_AS_TRUE();
 }
@@ -185,7 +189,7 @@ success_is_true QueryProtocol::read(char command, uint16_t aux, Frame &frame, si
         frame[2] = 2;
         std::copy(_challenge.begin(), _challenge.end(), frame.begin()+4);
         frame[12] = 255;
-        frame[13] = 1;
+        frame[13] = 3;
         frame[20] = control;
         u16le_t maximum{};
         maximum = frame.size();
@@ -208,7 +212,11 @@ success_is_true QueryProtocol::read(char command, uint16_t aux, Frame &frame, si
             status.flags = 0;
         }
         else
+        {
             channel.touch();
+            if (channel.unconfirmed)
+                status.flags &= ~16;
+        }
         size = sizeof(status);
         std::memcpy(frame.data(), &status, size);
         RETURN_SUCCESS_AS_TRUE();
@@ -270,7 +278,21 @@ QueryProtocol::Error QueryProtocol::open(Channel &channel, std::string_view name
         if (error)
             return Error::Missing;
     }
-    if (channel.query.open(*path) != SQLITE_OK)
+    auto access = ReadQuery::Access::ReadOnly;
+    if (_access == ReadQuery::Access::Disposable && canonical == "books" &&
+        channel.request.operation == Operation::OpenConfirmed && !(channel.config & 2))
+    {
+        std::filesystem::path file(*path);
+        std::error_code error;
+        if (file.is_absolute() && file.filename() == "books-demo.db" &&
+            std::filesystem::canonical(file, error) == file && !error &&
+            std::filesystem::is_regular_file(file, error) && !error &&
+            std::filesystem::hard_link_count(file, error) == 1 && !error)
+            access = ReadQuery::Access::Disposable;
+    }
+    if (access == ReadQuery::Access::ReadOnly)
+        channel.config |= 2;
+    if (channel.query.open(*path, access) != SQLITE_OK)
         return Error::Missing;
     channel.database = canonical;
     return Error::None;
@@ -291,10 +313,12 @@ QueryProtocol::Error QueryProtocol::perform(Channel &channel, size_t budget)
         channel.completed.echo = channel.request.session;
         channel.completed.header.session = freshToken();
         return Error::None;
+    case Operation::OpenConfirmed:
     case Operation::Open:
         if (body.empty() || (body.front() & ~35))
             return Error::Unsupported;
-        channel.config = body.front() | 2;
+        channel.config = body.front();
+        channel.confirmedClient = channel.request.operation == Operation::OpenConfirmed;
         return open(channel, body.substr(1));
     case Operation::Meta:
     case Operation::Config:
@@ -345,8 +369,11 @@ QueryProtocol::Error QueryProtocol::perform(Channel &channel, size_t budget)
     int code = channel.query.execute(channel.prefix, budget, [&](const auto &typed, auto &row) {
         return QueryText::render(typed, row, {}, channel.config & 32);
     });
-    if (code == SQLITE_OK)
+    if (code == SQLITE_OK && channel.query.execution().hasResult)
+    {
         channel.projection.order.clear();
+        channel.publish = Channel::Publication::Ordinary;
+    }
     channel.prefix.clear();
     channel.completed.sqlite = code;
     if (code == SQLITE_TOOBIG)
@@ -370,13 +397,20 @@ void QueryProtocol::process(size_t legacyBytes)
     constexpr size_t pool = 2 * 1024 * 1024;
     constexpr size_t global = ResultSnapshot::quota + pool;
     channel.publish = {};
+    if (channel.request.operation == Operation::Execute)
+        channel.query.resetExecution();
     auto error = perform(channel, std::min<size_t>({1024 * 1024, pool - std::min(pool, used),
                                                   global - std::min(global, used + legacyBytes)}));
     auto &header = completed.header;
     header.flags = error == Error::None ? 2 : 3;
     header.error = static_cast<uint8_t>(error);
+    completed.outcome = header.flags - 1;
     if (channel.request.operation == Operation::Execute)
     {
+        if (!(channel.config & 2) && error == Error::Storage)
+            completed.outcome = 4;
+        channel.sqlOutcome = completed.outcome;
+        channel.execution = channel.request;
         channel.sqlState = header.flags;
         channel.sqlCode = completed.sqlite;
     }
@@ -384,10 +418,13 @@ void QueryProtocol::process(size_t legacyBytes)
         completed.sqlite = channel.sqlCode;
     header.offset = channel.prefix.size();
     header.size = 32;
-    completed.outcome = header.flags - 1;
-    completed.idleMinutes = channel.prefix.empty() ? _cleanMinutes : _uploadMinutes;
+    bool transaction = channel.query.transaction();
+    completed.idleMinutes = channel.prefix.empty() && !transaction ? _cleanMinutes : _uploadMinutes;
     completed.config = channel.config;
-    completed.flags = channel.prefix.empty() ? 16 : 0;
+    completed.flags = transaction ? 32 : channel.prefix.empty() ? 16 : 0;
+    if (channel.confirmedClient && channel.request.operation == Operation::Execute &&
+        channel.publish == Channel::Publication::Ordinary)
+        completed.available = 1;
     if (auto result = channel.query.result())
     {
         completed.flags |= result->count ? 4 : 6;
@@ -417,6 +454,7 @@ void QueryProtocol::deliver()
             auto &old = _channels[idx];
             old.request = old.stream = {};
             old.status = {};
+            old.unconfirmed = false;
             old.busy = old.open = old.expired = false;
             old.last.clear();
             old.row.clear();
@@ -433,9 +471,10 @@ void QueryProtocol::deliver()
         return;
     }
     channel.status = channel.completed;
+    channel.unconfirmed = channel.request.operation == Operation::Execute && !(channel.config & 2);
     if (!channel.status.header.error)
     {
-        if (channel.request.operation == Operation::Open)
+        if (channel.request.operation == Operation::Open || channel.request.operation == Operation::OpenConfirmed)
             channel.open = true;
         if (channel.request.operation == Operation::Close)
             channel.open = false;
@@ -447,7 +486,6 @@ void QueryProtocol::deliver()
             channel.temporary = std::move(channel.candidate);
         }
         else if (channel.publish == Channel::Publication::Ordinary ||
-                 channel.request.operation == Operation::Execute ||
                  channel.request.operation == Operation::Position || !channel.open)
         {
             channel.temporary.clear();
@@ -572,7 +610,9 @@ QueryProtocol::Error QueryProtocol::inspect(Channel &channel, std::string_view b
         {
             if (property & ~35)
                 return Error::Unsupported;
-            uint8_t config = property | 2;
+            if ((property & 2) && !(channel.config & 2))
+                return Error::Permission;
+            uint8_t config = property | (channel.config & 2);
             if (config != channel.config && position && !eof)
             {
                 int code = channel.query.selectRow(position, [&](const auto &typed, auto &row) {
@@ -591,7 +631,8 @@ QueryProtocol::Error QueryProtocol::inspect(Channel &channel, std::string_view b
         property = 7;
     }
 
-    QueryText::Cursor cursor{position, delivered, flags, channel.config, channel.sqlState, channel.database};
+    QueryText::Cursor cursor{position, delivered, flags, channel.config, channel.sqlState,
+                             channel.database, channel.query.transaction(), channel.sqlOutcome};
     using Issue = QueryText::Error;
     ByteBuffer response;
     switch (QueryText::inspect(result, channel.projection, cursor, category, property, suffix, response))

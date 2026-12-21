@@ -18,6 +18,8 @@ struct Cursor
     uint16_t position, delivered;
     uint8_t flags, config, state;
     std::string_view database;
+    bool transaction = false;
+    uint8_t outcome = 0;
 };
 enum class Error { None, Request, Position, Unsupported, Limit, Storage };
 Error inspect(const ResultSnapshot *result, const QueryProjection &projection, Cursor cursor,

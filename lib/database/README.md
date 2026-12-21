@@ -23,7 +23,7 @@ with either or both of these environment variables set to existing files.
 - `FUJINET_DEMO_DB` enables the fixed read-only query of message from test where id = 1.
 - `FUJINET_CONSOLE_DB` enables the interactive console. The default is read-only.
 
-Use only disposable data. Writes require `FUJINET_CONSOLE_WRITES=disposable` and an
+Use only disposable data. Console writes require `FUJINET_CONSOLE_WRITES=disposable` and an
 absolute console path ending in books-demo.db. An optional `FUJINET_CONSOLE_ROOT`
 enables named files inside a dedicated canonical directory with owner-only access.
 Use a private local filesystem with no concurrent modifications from other processes.
@@ -44,15 +44,30 @@ A save checks the previous projected values under a write lock and commits only
 dirty fields. A failed save retains pending edits. Finish explicit transactions
 before saving and repeat the query after changing the schema.
 
-## Read-only query service
+## Query service
 
 The same PC configuration that enables the console exposes the configured file as
 `books` to one v2 host with eight independent slots. Optionally set
 `FUJINET_QUERY_ARCHIVE_DB` to an absolute path for a second alias, `archive`.
 Logical names ignore ASCII case. File paths keep their original spelling.
-A managed name collision blocks that alias at OPEN. Connections are read-only
-even in disposable console mode. Only configure files suitable for disclosure
+A managed name collision blocks that alias at OPEN. Connections default to read-only,
+including when the console enables writes. Only configure files suitable for disclosure
 to all clients on a trusted private bus.
+
+Direct SQL writes require a separate `FUJINET_QUERY_WRITES=disposable` opt-in
+and a confirmed OPEN (10, capability $0200) without the read-only flag. Only
+the books alias can write, using an existing canonical absolute books-demo.db
+regular file with one hard link. Use a private owner-controlled directory.
+Ordinary OPEN (2) and archive always stay read-only. CONFIG cannot elevate
+access. The connection enforces foreign keys, defensive mode and a 2048-page
+main database limit. Allow separate space for journals and temporary files.
+
+Writable hosts must confirm each terminal EXECUTE using K before sending
+another operation on that slot. Retry only identical bytes under the original
+identity. Unrecoverable confirmation loss requires independent reconciliation.
+The replay cache is volatile. Reset can race a commit. CLOSE and expiry release
+uncommitted transactions without committing them. Only row results replace a
+snapshot. Use a fresh SELECT to see changes. No RETURNING, batches or bindings.
 
 Discovery and request exchange use H/T/U/Y/K. The service worker owns the query
 connections and typed snapshots. Each slot publishes one row at a time,
@@ -75,4 +90,4 @@ A new SELECT resets projection and retains the channel's read-only configuration
 
 `FUJINET_QUERY_IDLE_MINUTES` and `FUJINET_QUERY_UPLOAD_MINUTES` accept positive
 decimal minutes up to 65535. Defaults are 60 and 5. An incomplete server upload
-uses the shorter interval. These settings leave legacy clients unchanged.
+or active transaction uses the shorter interval. These settings leave legacy clients unchanged.

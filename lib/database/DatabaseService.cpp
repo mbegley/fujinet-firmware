@@ -276,7 +276,12 @@ void DatabaseService::configureQuery(const char *path, const char *root)
 {
     std::lock_guard lock(_mutex);
     if (!_query && path && *path)
-        _query = std::make_unique<QueryProtocol>(path, root, std::getenv("FUJINET_QUERY_ARCHIVE_DB"));
+    {
+        const char *writes = std::getenv("FUJINET_QUERY_WRITES");
+        auto access = writes && std::string_view(writes) == "disposable"
+            ? ReadQuery::Access::Disposable : ReadQuery::Access::ReadOnly;
+        _query = std::make_unique<QueryProtocol>(path, root, std::getenv("FUJINET_QUERY_ARCHIVE_DB"), access);
+    }
 }
 
 success_is_true DatabaseService::queryWrite(char command, QueryProtocol::Bytes data)

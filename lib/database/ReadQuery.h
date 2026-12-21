@@ -3,6 +3,7 @@
 #include "ResultSnapshot.h"
 #include <chrono>
 #include <functional>
+#include <optional>
 #include <sqlite3.h>
 
 // Worker-owned. The adapter renders typed rows before publication.
@@ -11,7 +12,19 @@ class ReadQuery
 public:
     using Renderer = std::function<int(const ByteBuffer &, ByteBuffer &)>;
     ~ReadQuery();
-    int open(const std::string &path);
+    enum class Access { ReadOnly, Disposable };
+    struct Execution
+    {
+        std::optional<int64_t> changes, insertId;
+        int code = 0, extended = 0;
+        int64_t micros = 0;
+        std::array<char, 128> message{};
+        bool hasResult = false;
+    };
+    int open(const std::string &path, Access access = Access::ReadOnly);
+    bool transaction() const { return _connection && !sqlite3_get_autocommit(_connection); }
+    void resetExecution() { _execution = {}; }
+    const Execution &execution() const { return _execution; }
     void close();
     int execute(const std::string &sql, size_t budget, Renderer render);
     const ResultSnapshot *result() const { return _result.get(); }
@@ -21,6 +34,12 @@ public:
     size_t bytes() const { return _result ? _result->used + _result->metadataBytes : 0; }
 
 private:
+    Execution _execution;
+    Access _access = Access::ReadOnly;
+    int _action = 0;
+    std::optional<int64_t> _insert;
+    static int authorize(void *, int, const char *, const char *, const char *, const char *);
+    int run(const std::string &, size_t, const Renderer &);
     static int progress(void *context);
     sqlite3 *_connection = nullptr;
     std::unique_ptr<ResultSnapshot> _result;

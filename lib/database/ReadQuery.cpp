@@ -70,21 +70,66 @@ int describe(sqlite3_stmt *statement, ResultSnapshot &snapshot, size_t budget)
     return SQLITE_OK;
 }
 
-int authorizeRead(void *, int action, const char *, const char *argument, const char *schema,
-                  const char *source)
+// Supplemental syntax restrictions. SQLite authorization remains active on reprepare.
+std::string_view word(std::string_view &sql)
 {
+    for (;;)
+    {
+        sql.remove_prefix(std::min(sql.size(), sql.find_first_not_of(" ")));
+        if (!sql.starts_with("/*"))
+            break;
+        auto end = sql.find("*/", 2);
+        if (end == sql.npos)
+            return {};
+        sql.remove_prefix(end+2);
+    }
+    auto token = sql.substr(0, sql.find_first_not_of("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz"));
+    sql.remove_prefix(token.size());
+    return token;
+}
+
+bool matches(std::string_view token, const char *literal)
+{
+    return token.size() == std::strlen(literal) && !sqlite3_strnicmp(token.data(), literal, token.size());
+}
+}
+
+int ReadQuery::authorize(void *context, int action, const char *, const char *argument,
+                         const char *schema, const char *source)
+{
+    auto &self = *static_cast<ReadQuery *>(context);
     if (source)
         return SQLITE_DENY;
     switch (action)
     {
+    case SQLITE_CREATE_TABLE:
+    case SQLITE_CREATE_INDEX:
+    case SQLITE_DROP_TABLE:
+    case SQLITE_DROP_INDEX:
+    case SQLITE_ALTER_TABLE:
+    case SQLITE_REINDEX:
+    case SQLITE_INSERT:
+    case SQLITE_UPDATE:
+    case SQLITE_DELETE:
+    case SQLITE_TRANSACTION:
+        if (self._access != Access::Disposable || !self._action)
+            return SQLITE_DENY;
+        if (schema && sqlite3_stricmp(schema, "main") &&
+            !(self._action == SQLITE_ALTER_TABLE && action == SQLITE_UPDATE))
+            return SQLITE_DENY;
+        return SQLITE_OK;
     case SQLITE_SELECT:
+        if (self._action == SQLITE_INSERT)
+            return SQLITE_DENY;
+        return SQLITE_OK;
     case SQLITE_RECURSIVE:
         return SQLITE_OK;
     case SQLITE_READ:
         // COUNT(*) may authorize a table with no schema and an empty column name.
         if (!schema && argument && !*argument)
             return SQLITE_OK;
-        return schema && !sqlite3_stricmp(schema, "main") ? SQLITE_OK : SQLITE_DENY;
+        return schema && (!sqlite3_stricmp(schema, "main") || self._action == SQLITE_ALTER_TABLE)
+            ? SQLITE_OK : SQLITE_DENY;
     case SQLITE_FUNCTION:
         return argument && sqlite3_stricmp(argument, "load_extension") &&
                sqlite3_stricmp(argument, "readfile") && sqlite3_stricmp(argument, "writefile")
@@ -92,7 +137,6 @@ int authorizeRead(void *, int action, const char *, const char *argument, const 
     default:
         return SQLITE_DENY;
     }
-}
 }
 
 ReadQuery::~ReadQuery()
@@ -105,18 +149,47 @@ void ReadQuery::close()
     _result.reset();
     _position = 0;
     _row.clear();
+    if (transaction())
+    {
+        sqlite3_set_authorizer(_connection, nullptr, nullptr);
+        sqlite3_exec(_connection, "ROLLBACK", nullptr, nullptr, nullptr);
+    }
     sqlite3_close_v2(_connection);
+    _execution = {};
     _connection = nullptr;
 }
 
-int ReadQuery::open(const std::string &path)
+int ReadQuery::open(const std::string &path, Access access)
 {
-    int code = sqlite3_open_v2(path.c_str(), &_connection,
-                               SQLITE_OPEN_READONLY | SQLITE_OPEN_NOFOLLOW, nullptr);
+    close();
+    _access = access;
+    _action = 0;
+    int mode = access == Access::Disposable ? SQLITE_OPEN_READWRITE : SQLITE_OPEN_READONLY;
+    int code = sqlite3_open_v2(path.c_str(), &_connection, mode | SQLITE_OPEN_NOFOLLOW, nullptr);
+    if (code == SQLITE_OK && access == Access::Disposable && sqlite3_db_readonly(_connection, "main") != 0)
+        code = SQLITE_READONLY;
+    if (code == SQLITE_OK)
+        code = sqlite3_db_config(_connection, SQLITE_DBCONFIG_DEFENSIVE, 1, nullptr);
+    if (code == SQLITE_OK)
+        code = sqlite3_db_config(_connection, SQLITE_DBCONFIG_TRUSTED_SCHEMA, 0, nullptr);
+    if (code == SQLITE_OK)
+        code = sqlite3_db_config(_connection, SQLITE_DBCONFIG_ENABLE_FKEY, 1, nullptr);
     if (code == SQLITE_OK)
         code = sqlite3_busy_timeout(_connection, 100);
+    if (code == SQLITE_OK && access == Access::Disposable)
+    {
+        auto limit = [](void *, int, char **values, char **) {
+            return !values[0] || std::strcmp(values[0], "2048") ? 1 : 0;
+        };
+        code = sqlite3_exec(_connection, "PRAGMA max_page_count=2048", limit, nullptr, nullptr);
+        sqlite3_update_hook(_connection, [](void *ctx, int op, const char *, const char *, sqlite3_int64 id) {
+            auto &query = *static_cast<ReadQuery *>(ctx);
+            if (op == SQLITE_INSERT && query._action == SQLITE_INSERT)
+                query._insert = id;
+        }, this);
+    }
     if (code == SQLITE_OK)
-        code = sqlite3_set_authorizer(_connection, authorizeRead, nullptr);
+        code = sqlite3_set_authorizer(_connection, authorize, this);
     if (code == SQLITE_OK)
         code = sqlite3_exec(_connection, "SELECT 1 FROM sqlite_schema LIMIT 0", nullptr, nullptr, nullptr);
     if (code != SQLITE_OK)
@@ -141,6 +214,47 @@ int ReadQuery::progress(void *context)
 
 int ReadQuery::execute(const std::string &sql, size_t budget, Renderer render)
 {
+    auto start = std::chrono::steady_clock::now();
+    _execution = {};
+    _insert.reset();
+    _action = 0;
+    int code = run(sql, budget, render);
+    _execution.code = code & 255;
+    int extended = sqlite3_extended_errcode(_connection);
+    _execution.extended = (extended & 255) == _execution.code ? extended : code;
+    if (code != SQLITE_OK)
+        sqlite3_snprintf(_execution.message.size(), _execution.message.data(), "%s",
+                         extended == _execution.extended ? sqlite3_errmsg(_connection) : sqlite3_errstr(code));
+    _execution.micros = std::chrono::duration_cast<std::chrono::microseconds>(
+        std::chrono::steady_clock::now()-start).count();
+    return code;
+}
+
+int ReadQuery::run(const std::string &sql, size_t budget, const Renderer &render)
+{
+    std::string_view input(sql);
+    auto verb = word(input);
+    if (_access == Access::Disposable)
+    {
+        if (matches(verb, "insert"))
+            _action = SQLITE_INSERT;
+        else if (matches(verb, "update"))
+            _action = SQLITE_UPDATE;
+        else if (matches(verb, "delete"))
+            _action = SQLITE_DELETE;
+        else if (matches(verb, "create") || matches(verb, "drop"))
+            _action = SQLITE_CREATE_TABLE;
+        else if (matches(verb, "alter"))
+            _action = SQLITE_ALTER_TABLE;
+        else if (matches(verb, "begin") || matches(verb, "commit") || matches(verb, "rollback"))
+            _action = SQLITE_TRANSACTION;
+        if ((_action == SQLITE_INSERT || _action == SQLITE_UPDATE) && matches(word(input), "or"))
+        {
+            auto conflict = word(input);
+            if (!matches(conflict, "rollback") && !matches(conflict, "ignore") && !matches(conflict, "abort"))
+                return SQLITE_AUTH;
+        }
+    }
     _ticks = 0;
     _deadline = std::chrono::steady_clock::now() + std::chrono::seconds(2);
     sqlite3_progress_handler(_connection, 100, progress, this);
@@ -148,8 +262,9 @@ int ReadQuery::execute(const std::string &sql, size_t budget, Renderer render)
     const char *tail = nullptr;
     constexpr unsigned flags = SQLITE_PREPARE_NO_VTAB;
     int code = sqlite3_prepare_v3(_connection, sql.c_str(), -1, flags, &statement, &tail);
-    if (code == SQLITE_OK && (!statement || !sqlite3_stmt_readonly(statement) ||
-                              !sqlite3_column_count(statement) || sqlite3_bind_parameter_count(statement)))
+    if (code == SQLITE_OK && (!statement || sqlite3_bind_parameter_count(statement) ||
+        (_action ? sqlite3_column_count(statement) != 0 :
+                   !sqlite3_stmt_readonly(statement) || !sqlite3_column_count(statement))))
         code = SQLITE_AUTH;
     if (code == SQLITE_OK && *tail)
     {
@@ -158,6 +273,22 @@ int ReadQuery::execute(const std::string &sql, size_t budget, Renderer render)
         if (extra)
             code = SQLITE_ERROR;
         sqlite3_finalize(extra);
+    }
+    if (code != SQLITE_OK || _action)
+    {
+        if (code == SQLITE_OK)
+            code = sqlite3_step(statement);
+        int finish = sqlite3_finalize(statement);
+        sqlite3_progress_handler(_connection, 0, nullptr, nullptr);
+        if (code != SQLITE_DONE)
+            return code;
+        if (finish == SQLITE_OK && (_action == SQLITE_INSERT || _action == SQLITE_UPDATE || _action == SQLITE_DELETE))
+        {
+            _execution.changes = sqlite3_changes64(_connection);
+            if (*_execution.changes)
+                _execution.insertId = _insert;
+        }
+        return finish;
     }
     auto candidate = std::make_unique<ResultSnapshot>();
     ByteBuffer row, first, scratch;
@@ -203,6 +334,7 @@ int ReadQuery::execute(const std::string &sql, size_t budget, Renderer render)
     _position = candidate->count ? 1 : 0;
     _row.swap(first);
     _result.swap(candidate);
+    _execution.hasResult = true;
     return SQLITE_OK;
 }
 

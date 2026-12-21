@@ -400,7 +400,7 @@ TEST_CASE("Query protocol fences generations and preserves the last published ro
     REQUIRE(protocol.read('H', 0, response, length).is_success());
     CHECK(length == 32);
     CHECK(response[12] == 255);
-    CHECK(response[13] == 1);
+    CHECK(response[13] == 3);
     CHECK(response[20] == 8);
     QueryProtocol::Header header;
     header.operation = Operation::Start;
@@ -761,4 +761,320 @@ TEST_CASE("Selectors compare full SQLite labels and change order atomically")
     CHECK(projection.order == full);
     REQUIRE(projection.resolve(result, "#2,#1", false) == Error::None);
     CHECK(projection.order == std::vector<uint8_t>{1,0});
+}
+
+TEST_CASE("Confirmed SQL survives lost responses without re-executing mutations")
+{
+    namespace fs = std::filesystem;
+    using Op = QueryProtocol::Operation;
+    Fixture fixture;
+    auto dir = fs::temp_directory_path()/fixture.path;
+    REQUIRE(fs::create_directory(dir));
+    struct Cleanup
+    {
+        fs::path dir;
+        ~Cleanup() { std::error_code error; fs::remove_all(dir, error); }
+    } cleanup{dir};
+    fixture.path = (fs::canonical(dir)/"books-demo.db").string();
+    fixture.create("CREATE TABLE t(id INTEGER PRIMARY KEY,v INTEGER UNIQUE);INSERT INTO t VALUES(1,5);"
+                   "CREATE TABLE child(id REFERENCES t(id));CREATE TABLE log(n);"
+                   "CREATE TRIGGER log_insert AFTER INSERT ON log BEGIN UPDATE t SET v=99; END;");
+    auto value = [&](const char *sql = "SELECT v FROM t WHERE id=1") {
+        sqlite3 *db = nullptr;
+        REQUIRE(sqlite3_open_v2(fixture.path.c_str(), &db, SQLITE_OPEN_READONLY, nullptr) == SQLITE_OK);
+        sqlite3_stmt *stmt = nullptr;
+        REQUIRE(sqlite3_prepare_v2(db, sql, -1, &stmt, nullptr) == SQLITE_OK);
+        REQUIRE(sqlite3_step(stmt) == SQLITE_ROW);
+        int n = sqlite3_column_int(stmt, 0);
+        sqlite3_finalize(stmt);
+        sqlite3_close(db);
+        return n;
+    };
+    QueryProtocol protocol(fixture.path.c_str(), nullptr, fixture.path.c_str(), ReadQuery::Access::Disposable);
+    QueryProtocol::Frame reply{};
+    QueryProtocol::Token token{};
+    size_t length{};
+    unsigned seq[8]{}, gen[8]{};
+    auto packet = [&](unsigned slot, Op op, std::string_view text, unsigned offset = 0) {
+        QueryProtocol::Header h;
+        h.flags = 3;
+        h.operation = op;
+        h.slot = slot;
+        h.session = token;
+        h.sequence = slot == 8 ? 1 : ++seq[slot];
+        h.generation = slot == 8 ? 0 : gen[slot];
+        h.offset = offset;
+        h.total = text.size();
+        h.size = text.size();
+        ByteBuffer bytes(sizeof(h));
+        std::memcpy(bytes.data(), &h, sizeof(h));
+        bytes.insert(bytes.end(), text.begin(), text.end());
+        return bytes;
+    };
+    auto start = [&] {
+        REQUIRE(protocol.read('H', 0, reply, length).is_success());
+        std::copy_n(reply.begin()+4, 8, token.begin());
+        auto bytes = packet(8, Op::Start, std::string(8, 0));
+        REQUIRE(protocol.receive(bytes).is_success());
+        protocol.process(0);
+        protocol.deliver();
+        REQUIRE(protocol.read('U', 8, reply, length).is_success());
+        std::copy_n(reply.begin()+4, 8, token.begin());
+        std::fill_n(gen, 8, 0);
+        return bytes;
+    };
+    auto run = [&](ByteBuffer bytes, unsigned error = 0) {
+        INFO("slot " << int(bytes[2]) << " operation " << int(bytes[3]));
+        REQUIRE(protocol.receive(bytes).is_success());
+        REQUIRE(protocol.receive(bytes).is_success());
+        protocol.process(0);
+        REQUIRE(protocol.receive(bytes).is_success());
+        protocol.deliver();
+        REQUIRE(protocol.read('U', bytes[2], reply, length).is_success());
+        REQUIRE(reply[31] == error);
+        auto terminal = reply;
+        REQUIRE(protocol.receive(bytes).is_success());
+        CHECK_FALSE(protocol.pending());
+        REQUIRE(protocol.read('U', bytes[2], reply, length).is_success());
+        CHECK(reply == terminal);
+        bytes.back() ^= 1;
+        CHECK(protocol.receive(bytes).is_error());
+    };
+    auto confirm = [&](ByteBuffer bytes) {
+        bytes.resize(32);
+        std::fill(bytes.begin()+20, bytes.end(), 0);
+        bytes[30] = 1;
+        REQUIRE(protocol.acknowledge(bytes).is_success());
+        REQUIRE(protocol.acknowledge(bytes).is_success());
+    };
+    auto open = [&](unsigned slot, Op op = Op::OpenConfirmed, std::string_view name = "\x20" "books") {
+        seq[slot] = 0;
+        ++gen[slot];
+        run(packet(slot, op, name));
+    };
+    auto sql = [&](std::string_view text, unsigned error = 0, unsigned slot = 0) {
+        INFO(text);
+        auto bytes = packet(slot, Op::Execute, text);
+        run(bytes, error);
+        confirm(bytes);
+        return bytes;
+    };
+    auto first = start();
+    for (unsigned i = 0; i < 8; ++i)
+    {
+        open(i);
+        REQUIRE(reply[33] == 32);
+        sql("UPDATE t SET v=v+1", 0, i);
+        CHECK(value() == 6+int(i));
+    }
+    run(packet(0, Op::Append, "UPDATE "));
+    auto update = packet(0, Op::Execute, "t SET v=v+1", 7);
+    run(update);
+    CHECK(value() == 14);
+    auto next = packet(0, Op::Execute, "INSERT INTO t VALUES(2,21)");
+    CHECK(protocol.receive(next).is_error());
+    confirm(update);
+    run(next);
+    confirm(next);
+    CHECK(value("SELECT count(*) FROM t") == 2);
+    CHECK(protocol.receive(update).is_error());
+    sql("CREATE TABLE extra(id INTEGER PRIMARY KEY)");
+    sql("ALTER TABLE extra ADD COLUMN name TEXT");
+    sql("CREATE INDEX by_name ON extra(name)");
+    sql("DROP INDEX by_name");
+    sql("DROP TABLE extra");
+    sql("DELETE FROM t WHERE id=2");
+    CHECK(value("SELECT count(*) FROM t") == 1);
+    for (auto bad : {"INSERT INTO t VALUES(2,20) RETURNING id", "UPDATE t SET v=9 WHERE 0 RETURNING v",
+                     "DELETE FROM t RETURNING id", "REPLACE INTO t VALUES(1,1)", "INSERT INTO t SELECT 2,3",
+                     "WITH x AS (SELECT 1) UPDATE t SET v=0", "UPDATE OR FAIL t SET v=3",
+                     "INSERT OR REPLACE INTO t VALUES(1,3)", "INSERT INTO log VALUES(1)",
+                     "PRAGMA user_version=1", "ATTACH ':memory:' AS other", "VACUUM INTO 'forbidden'",
+                     "CREATE VIEW vv AS SELECT * FROM t", "SAVEPOINT s", "UPDATE t SET v=?",
+                     "UPDATE t SET v=1; DELETE FROM t", "UPDATE t SET v=1; garbage", "SELECT readfile('x')"})
+    {
+        INFO(bad);
+        auto bytes = packet(0, Op::Execute, bad);
+        REQUIRE(protocol.receive(bytes).is_success());
+        protocol.process(0);
+        protocol.deliver();
+        REQUIRE(protocol.read('U', 0, reply, length).is_success());
+        REQUIRE(reply[30] == 3);
+        confirm(bytes);
+        CHECK(value() == 14);
+        CHECK(value("SELECT count(*) FROM t") == 1);
+    }
+    sql("BEGIN");
+    CHECK((reply[32] & 48) == 32);
+    CHECK(reply[62] == 5);
+    sql("UPDATE t SET v=v+1");
+    sql("UPDATE t SET v=3", 2, 1);
+    CHECK(reply[56] == SQLITE_BUSY);
+    CHECK(value() == 14);
+    sql("INSERT INTO child VALUES(42)", 2);
+    CHECK((reply[32] & 48) == 32);
+    sql("ROLLBACK");
+    CHECK(value() == 14);
+    sql("BEGIN");
+    sql("UPDATE t SET v=4");
+    sql("INSERT OR ROLLBACK INTO t VALUES(1,3)", 2);
+    CHECK((reply[32] & 48) == 0);
+    CHECK(value() == 14);
+    sql("BEGIN");
+    sql("UPDATE t SET v=v+1");
+    sql("COMMIT");
+    CHECK(value() == 15);
+    for (auto end : {Op::Close, Op::Start, Op::Abandon})
+    {
+        sql("BEGIN");
+        auto old = sql("UPDATE t SET v=v+1");
+        if (end == Op::Close)
+            run(packet(0, end, ""));
+        else if (end == Op::Start)
+            start();
+        else
+        {
+            auto pending = packet(0, Op::Execute, "UPDATE t SET v=v+1");
+            run(pending);
+            protocol.expire();
+            protocol.clearExpired();
+            CHECK(protocol.receive(pending).is_error());
+        }
+        CHECK(value() == 15);
+        open(0);
+        CHECK(protocol.receive(old).is_error());
+    }
+    sql("BEGIN");
+    sql("UPDATE t SET v=v+1");
+    auto commit = packet(0, Op::Execute, "COMMIT");
+    REQUIRE(protocol.receive(commit).is_success());
+    protocol.process(0);
+    CHECK(value() == 16);
+    REQUIRE(protocol.read('H', 0, reply, length).is_success());
+    std::copy_n(reply.begin()+4, 8, token.begin());
+    REQUIRE(protocol.receive(packet(8, Op::Start, std::string(8, 0))).is_success());
+    protocol.deliver();
+    protocol.process(0);
+    protocol.deliver();
+    CHECK(protocol.receive(commit).is_error());
+    CHECK(protocol.receive(first).is_error());
+    CHECK(value() == 16);
+    start();
+    open(0, Op::Open);
+    CHECK(reply[33] == 34);
+    sql("DELETE FROM t", 10);
+    open(1, Op::OpenConfirmed, "\x22" "books");
+    CHECK(reply[33] == 34);
+    sql("DELETE FROM t", 10, 1);
+    open(2, Op::OpenConfirmed, "\x20" "archive");
+    CHECK(reply[33] == 34);
+    sql("DELETE FROM t", 10, 2);
+    CHECK(value() == 16);
+}
+
+TEST_CASE("Disposable execution facts stay statement-local and shutdown rolls back")
+{
+    Fixture fixture;
+    fixture.create("CREATE TABLE t(id INTEGER PRIMARY KEY, v TEXT);"
+                   "CREATE TABLE n(id TEXT PRIMARY KEY) WITHOUT ROWID;");
+    {
+        ReadQuery query;
+        REQUIRE(query.open(fixture.path, ReadQuery::Access::Disposable) == SQLITE_OK);
+        auto sql = [&](const char *text) {
+            INFO(text);
+            REQUIRE(query.execute(text, 65536, {}) == SQLITE_OK);
+            return query.execution();
+        };
+        auto insert = sql("INSERT INTO t VALUES(42,'first')");
+        CHECK(insert.changes.value() == 1);
+        CHECK(insert.insertId.value() == 42);
+        auto ignored = sql("INSERT OR IGNORE INTO t VALUES(42,'second')");
+        CHECK(ignored.changes.value() == 0);
+        CHECK_FALSE(ignored.insertId.has_value());
+        CHECK_FALSE(sql("INSERT INTO n VALUES('a')").insertId.has_value());
+        CHECK_FALSE(sql("UPDATE t SET v='third'").insertId.has_value());
+        CHECK_FALSE(sql("CREATE TABLE ddl(n)").changes.has_value());
+        REQUIRE(query.execute("INSERT INTO t VALUES(42,'dup')", 65536, {}) == SQLITE_CONSTRAINT);
+        const auto &failure = query.execution();
+        CHECK(failure.extended == SQLITE_CONSTRAINT_PRIMARYKEY);
+        CHECK(failure.message[0] != 0);
+        CHECK_FALSE(failure.insertId.has_value());
+        CHECK_FALSE(failure.changes.has_value());
+        auto result = sql("SELECT * FROM t");
+        CHECK(result.hasResult);
+        CHECK_FALSE(result.changes.has_value());
+        CHECK_FALSE(sql("BEGIN").changes.has_value());
+        sql("DELETE FROM t");
+        CHECK(query.transaction());
+    }
+    ReadQuery reader;
+    REQUIRE(reader.open(fixture.path) == SQLITE_OK);
+    REQUIRE(reader.execute("SELECT * FROM t", 65536, {}) == SQLITE_OK);
+    CHECK(reader.result()->count == 1);
+    CHECK(reader.execute("WITH vals AS (SELECT 1) DELETE FROM t", 65536, {}) == SQLITE_AUTH);
+    CHECK(reader.execute("REPLACE INTO t VALUES(42,'bad')", 65536, {}) == SQLITE_AUTH);
+}
+
+TEST_CASE("Confirmed OPEN checks the disposable path independently of caller flags")
+{
+    namespace fs = std::filesystem;
+    Fixture fixture;
+    fixture.create("CREATE TABLE test(id INTEGER)");
+    auto file = fs::canonical(fixture.path);
+    auto dir = file.parent_path()/("dir-"+fixture.path);
+    REQUIRE(fs::create_directory(dir));
+    struct Cleanup
+    {
+        fs::path dir;
+        ~Cleanup() { std::error_code error; fs::remove_all(dir, error); }
+    } cleanup{dir};
+    auto attempt = [&](fs::path path, ReadQuery::Access access, int error, bool managed = false) {
+        auto root = dir.string();
+        QueryProtocol protocol(path.string().c_str(), managed ? root.c_str() : nullptr, nullptr, access);
+        QueryProtocol::Frame reply{};
+        size_t size{};
+        QueryProtocol::Header h;
+        h.slot = 8;
+        h.flags = 3;
+        h.sequence = 1;
+        h.operation = QueryProtocol::Operation::Start;
+        REQUIRE(protocol.read('H', 0, reply, size).is_success());
+        auto run = [&](std::string_view body) {
+            std::copy_n(reply.begin()+4, 8, h.session.begin());
+            h.total = body.size();
+            h.size = body.size();
+            ByteBuffer bytes(sizeof(h));
+            std::memcpy(bytes.data(), &h, sizeof(h));
+            bytes.insert(bytes.end(), body.begin(), body.end());
+            REQUIRE(protocol.receive(bytes).is_success());
+            protocol.process(0);
+            protocol.deliver();
+            REQUIRE(protocol.read('U', h.slot, reply, size).is_success());
+        };
+        run(std::string(8, 0));
+        h.operation = QueryProtocol::Operation::OpenConfirmed;
+        h.slot = 0;
+        h.generation = 1;
+        run("\x20" "books");
+        REQUIRE(reply[31] == error);
+        if (!error)
+            CHECK(reply[33] == 34);
+    };
+    auto access = ReadQuery::Access::Disposable;
+    auto target = dir/"books-demo.db";
+    attempt(file, access, 0);
+    attempt(target, access, 3);
+    CHECK_FALSE(fs::exists(target));
+    std::error_code error;
+    fs::create_symlink(file, target, error);
+    if (!error)
+    {
+        attempt(target, access, 3);
+        fs::remove(target);
+    }
+    fs::copy_file(file, target);
+    attempt(target, ReadQuery::Access::ReadOnly, 0);
+    attempt(fs::relative(target), access, 0);
+    fs::copy_file(file, dir/"Fuji-BOOKS.db");
+    attempt(target, access, 3, true);
 }

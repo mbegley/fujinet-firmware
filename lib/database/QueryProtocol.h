@@ -11,7 +11,7 @@ public:
     using Bytes = std::span<const uint8_t>;
     using Frame = std::array<uint8_t, 256>;
     using Token = std::array<uint8_t, 8>;
-    enum class Operation : uint8_t { Start = 1, Open, Close, Execute, Position = 7, Append = 8, Abandon,
+    enum class Operation : uint8_t { Start = 1, Open, Close, Execute, Position = 7, Append = 8, Abandon, OpenConfirmed,
                                      Field = 65, Name, Fields, List, Meta, Config };
     struct Header
     {
@@ -24,7 +24,8 @@ public:
     };
     static_assert(sizeof(Header) == 32);
 
-    explicit QueryProtocol(const char *path, const char *root, const char *archive = nullptr);
+    explicit QueryProtocol(const char *path, const char *root, const char *archive = nullptr,
+                           ReadQuery::Access access = ReadQuery::Access::ReadOnly);
     success_is_true receive(Bytes data);
     success_is_true read(char command, uint16_t aux, Frame &frame, size_t &size);
     success_is_true acknowledge(Bytes data);
@@ -59,8 +60,10 @@ private:
         ReadQuery query;
         std::string database, prefix;
         Status completed{};
-        uint8_t config = 2, sqlState = 0;
+        uint8_t config = 2, sqlState = 0, sqlOutcome = 0;
         int sqlCode = 0;
+        bool confirmedClient = false;
+        Header execution{};
 
         QueryProjection projection;
         Operation upload{};
@@ -71,6 +74,7 @@ private:
         uint16_t selectedCount{};
 
         Header request{}, stream{}, temporaryStream{};
+        bool unconfirmed = false;
         ByteBuffer temporary;
         ByteBuffer last, row;
         Status status{};
@@ -84,6 +88,7 @@ private:
     Error select(Channel &channel, std::string_view body);
     Error perform(Channel &channel, size_t budget);
     Error open(Channel &channel, std::string_view name);
+    ReadQuery::Access _access;
     std::string _path, _root, _archive;
     Token _challenge{}, _session{}, _next{};
     std::array<Channel, control+1> _channels;
