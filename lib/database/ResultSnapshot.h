@@ -13,6 +13,12 @@ public:
     static constexpr size_t quota = 4 * 1024 * 1024;
     static constexpr size_t maxRow = 8192;
 
+    struct Column
+    {
+        std::string label, declared, database, table, origin;
+    };
+    std::vector<Column> metadata;
+    size_t metadataBytes = 0;
     struct Edit {
         ByteBuffer saved, pending;
     };
@@ -31,7 +37,8 @@ public:
     uint16_t handle = 0, count = 0, index = 0, columns = 0;
     size_t used = 0;
     success_is_true append(const ByteBuffer &row);
-    success_is_true readRow(uint16_t position, ByteBuffer &row);
+    success_is_true flush();
+    success_is_true readRow(uint16_t position, ByteBuffer &row) const;
 
 private:
     // Anonymous files keep both the payload and the seek index outside exported roots.

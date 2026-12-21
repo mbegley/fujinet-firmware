@@ -23,13 +23,14 @@ public:
     };
     static_assert(sizeof(Header) == 32);
 
-    explicit QueryProtocol(const char *path, const char *root);
+    explicit QueryProtocol(const char *path, const char *root, const char *archive = nullptr);
     success_is_true receive(Bytes data);
     success_is_true read(char command, uint16_t aux, Frame &frame, size_t &size);
     success_is_true acknowledge(Bytes data);
-    bool pending() const { return _busy; }
-    Clock::time_point expiry() const { return _expiry; }
+    bool pending() const { return _active != idle; }
+    Clock::time_point expiry() const;
     void expire();
+    void clearExpired();
     void process(size_t legacyBytes);
     void deliver();
     void clear();
@@ -50,15 +51,27 @@ private:
         u16le_t idleMinutes{};
     };
     static_assert(sizeof(Status) == 64);
-    void touch();
+    static constexpr uint8_t control = 8, idle = 9;
+    struct Channel
+    {
+        // Only the worker touches these while the request is in flight.
+        ReadQuery query;
+        std::string database, prefix;
+        Status completed{};
+
+        Header request{}, stream{};
+        ByteBuffer last, row;
+        Status status{};
+        Clock::time_point expiry = Clock::time_point::max();
+        bool busy = false, open = false, expired = false;
+        void touch();
+        void clear();
+    };
     uint16_t _cleanMinutes, _uploadMinutes;
-    Error perform(size_t budget);
-    std::string _path, _root, _prefix;
-    ReadQuery _query;
+    Error perform(Channel &channel, size_t budget);
+    Error open(Channel &channel, std::string_view name);
+    std::string _path, _root, _archive;
     Token _challenge{}, _session{}, _next{};
-    Header _request{}, _stream{};
-    ByteBuffer _last, _start, _row;
-    Status _status{}, _started{}, _completed{};
-    bool _busy = false, _open = false, _expired = false;
-    Clock::time_point _expiry = Clock::time_point::max();
+    std::array<Channel, control+1> _channels;
+    uint8_t _active = idle, _cleanup = idle;
 };

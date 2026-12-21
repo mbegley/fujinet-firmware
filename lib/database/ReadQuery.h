@@ -4,17 +4,18 @@
 #include <chrono>
 #include <sqlite3.h>
 
-// Worker-owned. The caller supplies its own row representation.
+// Worker-owned. The adapter renders typed rows before publication.
 class ReadQuery
 {
 public:
-    using Encoder = int (*)(sqlite3_stmt *, ByteBuffer &);
+    using Renderer = int (*)(const ByteBuffer &, ByteBuffer &);
     ~ReadQuery();
     int open(const std::string &path);
     void close();
-    int execute(const std::string &sql, Encoder encode, size_t budget);
+    int execute(const std::string &sql, size_t budget, Renderer render);
     const ResultSnapshot *result() const { return _result.get(); }
-    const ByteBuffer &first() const { return _first; }
+    ByteBuffer takeFirst() { return std::move(_first); }
+    size_t bytes() const { return _result ? _result->used + _result->metadataBytes : 0; }
 
 private:
     static int progress(void *context);

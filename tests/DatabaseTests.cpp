@@ -206,6 +206,31 @@ TEST_CASE("Stream budget includes prefixes and a full queue is cancellable")
         DatabaseService service(fixture.path.c_str());
         startQuery(service);
         waitFor(service, State::Ready);
+        service.configureQuery(fixture.path.c_str(), nullptr);
+        QueryProtocol::Frame reply;
+        size_t size{};
+        REQUIRE(service.queryRead('H', 0, reply, size).is_success());
+        QueryProtocol::Header header;
+        header.operation = QueryProtocol::Operation::Start;
+        header.slot = 8;
+        header.sequence = 1;
+        header.flags = 3;
+        header.size = 8;
+        header.total = 8;
+        std::copy_n(reply.begin()+4, 8, header.session.begin());
+        ByteBuffer start(sizeof(header)+8);
+        std::memcpy(start.data(), &header, sizeof(header));
+        REQUIRE(service.queryWrite('T', start).is_success());
+        auto deadline = std::chrono::steady_clock::now() + 1s;
+        do
+        {
+            REQUIRE(service.queryRead('U', 8, reply, size).is_success());
+            if (reply[30] == 2)
+                break;
+            std::this_thread::sleep_for(1ms);
+        } while (std::chrono::steady_clock::now() < deadline);
+        CHECK(reply[30] == 2);
+        CHECK(service.status().state == State::Ready);
         service.close();
         waitFor(service, State::Closed);
         startQuery(service);
@@ -297,7 +322,8 @@ TEST_CASE("Query protocol fences generations and preserves the last published ro
     size_t length = 0;
     REQUIRE(protocol.read('H', 0, response, length).is_success());
     CHECK(length == 32);
-    CHECK(response[12] == 3);
+    CHECK(response[12] == 7);
+    CHECK(response[20] == 8);
     QueryProtocol::Header header;
     header.operation = Operation::Start;
     header.slot = 8;
@@ -375,7 +401,7 @@ TEST_CASE("Query protocol fences generations and preserves the last published ro
     CHECK(response[32] == '4');
     CHECK(response[33] == '2');
     protocol.expire();
-    protocol.clear();
+    protocol.clearExpired();
     CHECK(protocol.receive(prefix).is_error());
     CHECK(protocol.read('Y', 0, response, length).is_error());
     REQUIRE(protocol.read('U', 0, response, length).is_success());
@@ -390,4 +416,154 @@ TEST_CASE("Query protocol fences generations and preserves the last published ro
     send(std::string(8, 0));
     CHECK(protocol.receive(start).is_error());
     CHECK(protocol.receive(opened).is_error());
+}
+
+TEST_CASE("Q snapshots retain types, origin and labels independently of CSV")
+{
+    Fixture fixture;
+    fixture.create("CREATE TABLE books(id INTEGER PRIMARY KEY); INSERT INTO books VALUES(9007199254740993)");
+    ReadQuery query;
+    REQUIRE(query.open(fixture.path) == SQLITE_OK);
+    REQUIRE(query.execute("SELECT id AS MiXeD,1.0000000000000002,NULL,'',x'',0,'\\N',"
+                          "cast(x'c29b00222c' AS TEXT),x'009b' FROM books "
+                          "UNION ALL SELECT '2',0,0,0,0,0,0,0,0", 65536, nullptr) == SQLITE_OK);
+    auto result = query.result();
+    REQUIRE(result->metadata.size() == 9);
+    CHECK(result->metadata[0].label == "MiXeD");
+    ByteBuffer row;
+    REQUIRE(result->readRow(1, row).is_success());
+    ByteBuffer expected;
+    auto field = [&](char tag, std::string_view value) {
+        expected.push_back(tag);
+        expected.push_back(value.size());
+        expected.push_back(0);
+        expected.insert(expected.end(), value.begin(), value.end());
+    };
+    field('I', "9007199254740993");
+    field('F', "1.0000000000000002");
+    field('N', "");
+    field('T', "");
+    field('B', "");
+    field('I', "0");
+    field('T', "\\N");
+    field('T', std::string_view("\xc2\x9b\0\",", 5));
+    field('B', std::string_view("\0\x9b", 2));
+    CHECK(row == expected);
+    sqlite3 *writer = nullptr;
+    REQUIRE(sqlite3_open(fixture.path.c_str(), &writer) == SQLITE_OK);
+    REQUIRE(sqlite3_exec(writer, "UPDATE books SET id=1", nullptr, nullptr, nullptr) == SQLITE_OK);
+    REQUIRE(sqlite3_close(writer) == SQLITE_OK);
+    REQUIRE(result->readRow(1, row).is_success());
+    CHECK(row == expected);
+    REQUIRE(result->readRow(2, row).is_success());
+    CHECK(row.front() == 'T');
+    CHECK(query.execute("SELECT id FROM books", 1, nullptr) == SQLITE_TOOBIG);
+    CHECK(query.result() == result);
+    REQUIRE(query.execute("SELECT id AS KeyName FROM books WHERE 0", 1024, nullptr) == SQLITE_OK);
+    result = query.result();
+    CHECK(result->count == 0);
+    REQUIRE(result->metadata.size() == 1);
+    CHECK(result->metadata[0].label == "KeyName");
+    CHECK(result->metadata[0].declared == "INTEGER");
+    CHECK(result->metadata[0].table == "books");
+    CHECK(result->metadata[0].origin == "id");
+}
+
+TEST_CASE("Eight independent Q slots share admission, expiry and a reset fence")
+{
+    Fixture fixture;
+    fixture.create("CREATE TABLE books(id INTEGER); WITH RECURSIVE t(n) AS (VALUES(1) UNION ALL "
+                   "SELECT n+1 FROM t WHERE n<240) INSERT INTO books SELECT n FROM t");
+    using Op = QueryProtocol::Operation;
+    QueryProtocol protocol(fixture.path.c_str(), nullptr);
+    QueryProtocol::Frame reply;
+    size_t size{};
+    QueryProtocol::Header header;
+    header.flags = 3;
+    auto queue = [&](uint8_t slot, Op op, unsigned seq, std::string_view body, unsigned generation = 1) {
+        header.slot = slot;
+        header.operation = op;
+        header.sequence = seq;
+        header.generation = slot == 8 ? 0 : generation;
+        header.total = body.size();
+        header.size = body.size();
+        ByteBuffer frame(sizeof(header));
+        std::memcpy(frame.data(), &header, sizeof(header));
+        frame.insert(frame.end(), body.begin(), body.end());
+        REQUIRE(protocol.receive(frame).is_success());
+        return frame;
+    };
+    auto start = [&] {
+        REQUIRE(protocol.read('H', 0, reply, size).is_success());
+        std::copy_n(reply.begin()+4, 8, header.session.begin());
+        queue(8, Op::Start, 1, std::string(8, 0));
+    };
+    auto complete = [&](uint8_t slot, unsigned error = 0) {
+        REQUIRE(protocol.pending());
+        protocol.process(ResultSnapshot::quota);
+        protocol.deliver();
+        REQUIRE(protocol.read('U', slot, reply, size).is_success());
+        INFO("slot " << int(slot) << " error " << int(reply[31]) << " sqlite " << int(reply[56]));
+        REQUIRE(reply[30] == (error ? 3 : 2));
+        REQUIRE(reply[31] == error);
+    };
+    start();
+    complete(8);
+    std::copy_n(reply.begin()+4, 8, header.session.begin());
+    for (int i = 0; i < 8; ++i)
+        queue(i, Op::Open, 1, "\002BoOkS");
+    for (int i = 0; i < 8; ++i)
+    {
+        complete(i);
+        queue(i, Op::Execute, 2, "SELECT " + std::to_string(i));
+    }
+    for (int i = 0; i < 8; ++i)
+    {
+        complete(i);
+        REQUIRE(protocol.read('Y', i*4096, reply, size).is_success());
+        CHECK(reply[2] == i);
+        CHECK(reply[32] == '0'+i);
+    }
+    queue(7, Op::Execute, 3, "SELECT printf('%04000d',id),printf('%01000d',id) FROM books");
+    complete(7, 4);
+    REQUIRE(protocol.read('Y', 7*4096, reply, size).is_success());
+    CHECK(reply[32] == '7');
+    const char *large = "SELECT printf('%04000d',id) FROM books";
+    for (int i = 0; i < 3; ++i)
+    {
+        queue(i, Op::Execute, 3, large);
+        complete(i, i == 2 ? 4 : 0);
+    }
+    REQUIRE(protocol.read('Y', 8192, reply, size).is_success());
+    CHECK(reply[32] == '2');
+    queue(4, Op::Execute, 3, "SELECT NULL,'\\N',x'',x'009b',cast(x'c29b00222c' AS TEXT)");
+    complete(4);
+    REQUIRE(protocol.read('Y', 4*4096, reply, size).is_success());
+    const std::string csv = "\\N,\\\\N,\\B,\\B009B,\"\\xC2\\x9B\\x00\"\",\"\x9b";
+    CHECK(std::equal(csv.begin(), csv.end(), reinterpret_cast<const char *>(reply.data()+32)));
+    auto fragment = queue(5, Op::Append, 3, "SELECT ");
+    complete(5);
+    fragment.back() = 'X';
+    CHECK(protocol.receive(fragment).is_error());
+    protocol.expire();
+    protocol.clearExpired();
+    CHECK(protocol.read('Y', 5*4096, reply, size).is_error());
+    CHECK(protocol.read('Y', 6*4096, reply, size).is_success());
+    auto reopened = queue(5, Op::Open, 1, "\002BOOKS", 2);
+    complete(5);
+    CHECK(protocol.receive(fragment).is_error());
+    CHECK(protocol.read('Y', 5*4096, reply, size).is_error());
+    auto late = queue(6, Op::Execute, 3, "SELECT 10");
+    queue(7, Op::Close, 4, "");
+    protocol.process(0);
+    start();
+    protocol.deliver();
+    CHECK(protocol.read('Y', 6*4096, reply, size).is_error());
+    complete(8);
+    CHECK_FALSE(protocol.pending());
+    CHECK(protocol.receive(late).is_error());
+    QueryProtocol restarted(fixture.path.c_str(), nullptr);
+    CHECK(restarted.receive(late).is_error());
+    CHECK(restarted.receive(reopened).is_error());
+    CHECK(protocol.read('Y', 6*4096, reply, size).is_error());
 }

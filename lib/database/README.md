@@ -47,16 +47,19 @@ before saving and repeat the query after changing the schema.
 ## Read-only query service
 
 The same PC configuration that enables the console exposes the configured file as
-`books` to one independent v2 client. The connection always opens read-only, even
-in disposable console mode. Keep this service on a trusted private bus. Only
-configure a file suitable for disclosure to all clients. A conflicting managed
-`books` entry prevents opening the alias.
+`books` to one v2 host with eight independent slots. Optionally set
+`FUJINET_QUERY_ARCHIVE_DB` to an absolute path for a second alias, `archive`.
+Logical names ignore ASCII case. File paths keep their original spelling.
+A managed name collision blocks that alias at OPEN. Connections are read-only
+even in disposable console mode. Only configure files suitable for disclosure
+to all clients on a trusted private bus.
 
 Discovery and request exchange use H/T/U/Y/K. The service worker owns the query
-connection and snapshot. Only the first row is exposed in this revision. The
-previous row remains available after failed replacement. The maximum spool is
-1 MiB per candidate, with a combined limit of 6 MiB including the console and an
-old result during replacement. This does not bound SQLite working memory.
+connections and typed snapshots. Only the first CSV row per slot is exposed.
+A failed replacement preserves the old row. Snapshot admission counts payload,
+index and metadata against 1 MiB per candidate and 2 MiB shared across all slots
+including replacements. The console retains 4 MiB within a combined 6 MiB.
+SQLite working memory and bounded transfer buffers are separate.
 
 `FUJINET_QUERY_IDLE_MINUTES` and `FUJINET_QUERY_UPLOAD_MINUTES` accept positive
 decimal minutes up to 65535. Defaults are 60 and 5. An incomplete server upload

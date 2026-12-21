@@ -64,6 +64,7 @@ private:
         Error error = Error::Query;
     };
 
+    Clock::time_point serviceClients(std::unique_lock<std::mutex> &lock);
     void run();
     void touch();
     void cancel();

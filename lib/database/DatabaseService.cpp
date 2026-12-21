@@ -1,5 +1,6 @@
 #include "DatabaseService.h"
 #include <algorithm>
+#include <cstdlib>
 
 DatabaseService::DatabaseService(const char *path, std::chrono::milliseconds idle)
     : DatabaseService(path, nullptr, idle)
@@ -213,7 +214,13 @@ int DatabaseService::append(Scan &scan, const uint8_t *data, size_t length)
                 if (now >= _expires)
                     cancel();
                 else
-                    _changed.wait_until(lock, Clock::time_point(_expires));
+                {
+                    // A stalled v0 reader must not monopolize the only worker.
+                    auto wake = serviceClients(lock);
+                    if (current(scan) && _count == _queue.size() &&
+                        !(_query && _query->pending()) && !(_console && _console->pending()))
+                        _changed.wait_until(lock, std::min(wake, _expires));
+                }
                 scan.deadline += Clock::now() - now;
                 continue;
             }
@@ -269,7 +276,7 @@ void DatabaseService::configureQuery(const char *path, const char *root)
 {
     std::lock_guard lock(_mutex);
     if (!_query && path && *path)
-        _query = std::make_unique<QueryProtocol>(path, root);
+        _query = std::make_unique<QueryProtocol>(path, root, std::getenv("FUJINET_QUERY_ARCHIVE_DB"));
 }
 
 success_is_true DatabaseService::queryWrite(char command, QueryProtocol::Bytes data)
@@ -293,46 +300,54 @@ success_is_true DatabaseService::queryRead(char command, uint16_t aux, QueryProt
     return _query->read(command, aux, data, size);
 }
 
+DatabaseService::Clock::time_point DatabaseService::serviceClients(std::unique_lock<std::mutex> &lock)
+{
+    if (_query && _query->pending())
+    {
+        lock.unlock();
+        _query->process(_console ? _console->spoolBytes() : 0);
+        lock.lock();
+        _query->deliver();
+    }
+    if (_query && Clock::now() >= _query->expiry())
+    {
+        _query->expire();
+        lock.unlock();
+        _query->clearExpired();
+        lock.lock();
+    }
+    if (_console && _console->pending())
+    {
+        lock.unlock();
+        _console->process();
+        lock.lock();
+        _console->deliver();
+    }
+    if (_console && Clock::now() >= _console->expiry())
+    {
+        _console->expire();
+        lock.unlock();
+        _console->clear();
+        lock.lock();
+    }
+    auto expiry = _console ? _console->expiry() : Clock::time_point::max();
+    return _query ? std::min(expiry, _query->expiry()) : expiry;
+}
+
 void DatabaseService::run()
 {
     fnDatabase db;
     std::unique_lock lock(_mutex);
     while (!_stop)
     {
-        if (_query && _query->pending())
+        auto expiry = serviceClients(lock);
+        if (_stop)
+            break;
+        if ((_query && _query->pending()) || (_console && _console->pending()))
         {
-            lock.unlock();
-            _query->process(_console ? _console->spoolBytes() : 0);
-            lock.lock();
-            _query->deliver();
+            if (!_pending && _status.state != State::Opening && _status.state != State::Closing)
+                continue;
         }
-        if (_query && Clock::now() >= _query->expiry())
-        {
-            _query->expire();
-            lock.unlock();
-            _query->clear();
-            lock.lock();
-            continue;
-        }
-        if (_console && _console->pending())
-        {
-            lock.unlock();
-            _console->process();
-            lock.lock();
-            _console->deliver();
-            continue;
-        }
-        auto expiry = _console ? _console->expiry() : Clock::time_point::max();
-        if (Clock::now() >= expiry)
-        {
-            _console->expire();
-            lock.unlock();
-            _console->clear();
-            lock.lock();
-            continue;
-        }
-        if (_query)
-            expiry = std::min(expiry, _query->expiry());
         State state = _status.state;
         if (state == State::Closed || _status.error == Error::Cleanup)
         {

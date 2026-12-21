@@ -16,7 +16,14 @@ success_is_true ResultSnapshot::append(const ByteBuffer &row)
     RETURN_SUCCESS_AS_TRUE();
 }
 
-success_is_true ResultSnapshot::readRow(uint16_t position, ByteBuffer &row)
+success_is_true ResultSnapshot::flush()
+{
+    if (!_rows || !_offsets || std::fflush(_rows.get()) || std::fflush(_offsets.get()))
+        RETURN_ERROR_AS_FALSE();
+    RETURN_SUCCESS_AS_TRUE();
+}
+
+success_is_true ResultSnapshot::readRow(uint16_t position, ByteBuffer &row) const
 {
     long offset = 0;
     u16le_t length{};
@@ -24,7 +31,7 @@ success_is_true ResultSnapshot::readRow(uint16_t position, ByteBuffer &row)
         std::fseek(_offsets.get(), (position - 1) * sizeof(offset), SEEK_SET) ||
         std::fread(&offset, sizeof(offset), 1, _offsets.get()) != 1 ||
         std::fseek(_rows.get(), offset, SEEK_SET) ||
-        std::fread(&length, sizeof(length), 1, _rows.get()) != 1 || length > maxRow)
+        std::fread(&length, sizeof(length), 1, _rows.get()) != 1 || length > maxRow + 3 * metadata.size())
         RETURN_ERROR_AS_FALSE();
     row.resize(length);
     if (std::fread(row.data(), 1, row.size(), _rows.get()) != row.size())
