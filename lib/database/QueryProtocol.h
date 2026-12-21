@@ -11,7 +11,7 @@ public:
     using Bytes = std::span<const uint8_t>;
     using Frame = std::array<uint8_t, 256>;
     using Token = std::array<uint8_t, 8>;
-    enum class Operation : uint8_t { Start = 1, Open, Close, Execute, Append = 8, Abandon };
+    enum class Operation : uint8_t { Start = 1, Open, Close, Execute, Position = 7, Append = 8, Abandon };
     struct Header
     {
         uint8_t major = 2, minor = 0, slot = 0;
@@ -58,6 +58,7 @@ private:
         ReadQuery query;
         std::string database, prefix;
         Status completed{};
+        uint8_t config = 2;
 
         Header request{}, stream{};
         ByteBuffer last, row;

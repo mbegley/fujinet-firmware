@@ -14,14 +14,17 @@ public:
     void close();
     int execute(const std::string &sql, size_t budget, Renderer render);
     const ResultSnapshot *result() const { return _result.get(); }
-    ByteBuffer takeFirst() { return std::move(_first); }
+    int selectRow(uint32_t position, Renderer render);
+    uint32_t position() const { return _position; }
+    ByteBuffer takeRow() { return std::move(_row); }
     size_t bytes() const { return _result ? _result->used + _result->metadataBytes : 0; }
 
 private:
     static int progress(void *context);
     sqlite3 *_connection = nullptr;
     std::unique_ptr<ResultSnapshot> _result;
-    ByteBuffer _first;
+    uint32_t _position = 0;
+    ByteBuffer _row;
     std::chrono::steady_clock::time_point _deadline;
     unsigned _ticks = 0;
 };

@@ -156,6 +156,7 @@ void QueryProtocol::expire()
 void QueryProtocol::Channel::clear()
 {
     query.close();
+    config = 2;
     database.clear();
     prefix.clear();
 }
@@ -246,7 +247,7 @@ success_is_true QueryProtocol::read(char command, uint16_t aux, Frame &frame, si
         frame[1] = 'D';
         frame[2] = 2;
         std::copy(_challenge.begin(), _challenge.end(), frame.begin()+4);
-        frame[12] = 7;
+        frame[12] = 15;
         frame[20] = control;
         u16le_t maximum{};
         maximum = frame.size();
@@ -350,9 +351,21 @@ QueryProtocol::Error QueryProtocol::perform(Channel &channel, size_t budget)
         channel.completed.header.session = freshToken();
         return Error::None;
     case Operation::Open:
-        if (body.empty() || (body.front() != 0 && body.front() != 2))
+        if (body.empty() || static_cast<uint8_t>(body.front()) > 3)
             return Error::Unsupported;
+        channel.config = body.front() | 2;
         return open(channel, body.substr(1));
+    case Operation::Position:
+    {
+        u32le_t position{};
+        if (body.size() != sizeof(position) || !channel.prefix.empty())
+            return Error::Request;
+        std::memcpy(&position, body.data(), sizeof(position));
+        int code = channel.query.selectRow(position, renderCSV);
+        if (code == SQLITE_RANGE)
+            return Error::Position;
+        return code == SQLITE_OK ? Error::None : Error::Storage;
+    }
     case Operation::Close:
         if (!body.empty())
             return Error::Request;
@@ -407,11 +420,12 @@ void QueryProtocol::process(size_t legacyBytes)
     header.size = 32;
     completed.outcome = header.flags - 1;
     completed.idleMinutes = channel.prefix.empty() ? _cleanMinutes : _uploadMinutes;
+    completed.config = channel.config;
     completed.flags = channel.prefix.empty() ? 16 : 0;
     if (auto result = channel.query.result())
     {
         completed.flags |= result->count ? 4 : 6;
-        completed.position = result->count ? 1 : 0;
+        completed.position = channel.query.position();
         completed.count = result->count;
         completed.columns = result->columns;
         completed.column = result->count ? 1 : 0;
@@ -453,10 +467,11 @@ void QueryProtocol::deliver()
             channel.open = true;
         if (channel.request.operation == Operation::Close)
             channel.open = false;
-        if (channel.request.operation == Operation::Execute || !channel.open)
+        if (channel.request.operation == Operation::Execute ||
+            channel.request.operation == Operation::Position || !channel.open)
         {
             channel.stream = channel.request;
-            channel.row = channel.query.takeFirst();
+            channel.row = channel.query.takeRow();
         }
     }
     channel.status.header.total = channel.row.size();

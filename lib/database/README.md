@@ -55,7 +55,9 @@ even in disposable console mode. Only configure files suitable for disclosure
 to all clients on a trusted private bus.
 
 Discovery and request exchange use H/T/U/Y/K. The service worker owns the query
-connections and typed snapshots. Only the first CSV row per slot is exposed.
+connections and typed snapshots. Each slot publishes one CSV row at a time.
+Hosts with capability $08 can send POSITION (7) with a one-based u32le
+record number. This reads the immutable snapshot without reissuing SQL.
 A failed replacement preserves the old row. Snapshot admission counts payload,
 index and metadata against 1 MiB per candidate and 2 MiB shared across all slots
 including replacements. The console retains 4 MiB within a combined 6 MiB.

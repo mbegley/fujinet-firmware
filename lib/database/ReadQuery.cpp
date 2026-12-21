@@ -102,7 +102,8 @@ ReadQuery::~ReadQuery()
 void ReadQuery::close()
 {
     _result.reset();
-    _first.clear();
+    _position = 0;
+    _row.clear();
     sqlite3_close_v2(_connection);
     _connection = nullptr;
 }
@@ -198,7 +199,24 @@ int ReadQuery::execute(const std::string &sql, size_t budget, Renderer render)
         return finish;
     if (candidate->flush().is_error())
         return SQLITE_IOERR;
-    _first.swap(first);
+    _position = candidate->count ? 1 : 0;
+    _row.swap(first);
     _result.swap(candidate);
     return SQLITE_OK;
+}
+
+int ReadQuery::selectRow(uint32_t position, Renderer render)
+{
+    if (!_result || !position || position > _result->count)
+        return SQLITE_RANGE;
+    ByteBuffer typed, candidate;
+    if (_result->readRow(position, typed).is_error())
+        return SQLITE_IOERR;
+    int code = render(typed, candidate);
+    if (code == SQLITE_OK)
+    {
+        _row.swap(candidate);
+        _position = position;
+    }
+    return code;
 }
