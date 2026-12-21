@@ -322,7 +322,7 @@ TEST_CASE("Query protocol fences generations and preserves the last published ro
     size_t length = 0;
     REQUIRE(protocol.read('H', 0, response, length).is_success());
     CHECK(length == 32);
-    CHECK(response[12] == 15);
+    CHECK(response[12] == 127);
     CHECK(response[20] == 8);
     QueryProtocol::Header header;
     header.operation = Operation::Start;
@@ -587,6 +587,30 @@ TEST_CASE("Eight independent Q slots share admission, expiry and a reset fence")
     CHECK(reply[36] == 2);
     REQUIRE(protocol.read('Y', 6*4096, reply, size).is_success());
     CHECK(reply == selected);
+    auto part = queue(4, Op::List, 4, "#5,#2,#1,#3,#4");
+    complete(4);
+    part.back() = '3';
+    CHECK(protocol.receive(part).is_error());
+    queue(4, Op::Execute, 5, "SELECT 123");
+    complete(4, 1);
+    const std::string_view preview("\1\0\0\0\0\0", 6);
+    auto request = queue(4, Op::Fields, 6, preview);
+    complete(4);
+    REQUIRE(protocol.receive(request).is_success());
+    CHECK_FALSE(protocol.pending());
+    CHECK(reply[46] == 5);
+    REQUIRE(protocol.read('Y', 4*4096+2048, reply, size).is_success());
+    const std::string fields = "\\xC2\\x9B\\x00\",\x9b\\\\N\x9b\\N\x9b\\B\x9b\\B009B\x9b";
+    CHECK(std::equal(fields.begin(), fields.end(), reinterpret_cast<const char *>(reply.data()+32)));
+    REQUIRE(protocol.read('Y', 4*4096, reply, size).is_success());
+    CHECK(std::equal(csv.begin(), csv.end(), reinterpret_cast<const char *>(reply.data()+32)));
+    queue(4, Op::List, 7, "#4,#3");
+    complete(4);
+    queue(4, Op::Fields, 8, std::string_view("\1\0\0\0\1\0",6));
+    complete(4);
+    REQUIRE(protocol.read('Y', 4*4096, reply, size).is_success());
+    CHECK(std::string_view(reinterpret_cast<const char *>(reply.data()+32), 9) == "\\B009B,\\B");
+    CHECK(protocol.read('Y', 4*4096+2048, reply, size).is_error());
     auto late = queue(6, Op::Position, 6, std::string_view("\3\0\0\0", 4));
     queue(7, Op::Close, 4, "");
     protocol.process(0);
@@ -600,4 +624,43 @@ TEST_CASE("Eight independent Q slots share admission, expiry and a reset fence")
     CHECK(restarted.receive(late).is_error());
     CHECK(restarted.receive(reopened).is_error());
     CHECK(protocol.read('Y', 6*4096, reply, size).is_error());
+}
+
+TEST_CASE("Selectors compare full SQLite labels and change order atomically")
+{
+    using Error = QueryProjection::Error;
+    ResultSnapshot result;
+    for (auto name : {"Title", "Author", "a,b", "a\"b", "a\\b", "#1", "Été", "a b", "DELETE FROM Books"})
+    {
+        ResultSnapshot::Column column;
+        column.label = name;
+        result.metadata.push_back(column);
+    }
+    result.columns = result.metadata.size();
+    QueryProjection projection;
+    for (auto name : {"title", "TITLE", "Title", "\"tITle\""})
+    {
+        CHECK(projection.resolve(result, name, true) == Error::None);
+        CHECK(projection.order == std::vector<uint8_t>{0});
+    }
+    REQUIRE(projection.resolve(result,
+        R"(author,"a,b","a""b","a\\b","#1","\xC3\x89Té","a b","DELETE FROM Books",#1)", false) == Error::None);
+    auto full = projection.order;
+    CHECK(full == std::vector<uint8_t>{1,2,3,4,5,6,7,8,0});
+    CHECK(projection.resolve(result, "\"été\"", false) == Error::Missing);
+    CHECK(projection.resolve(result, "Title,TITLE", false) == Error::Duplicate);
+    CHECK(projection.resolve(result, "#1,Title", false) == Error::Duplicate);
+    CHECK(projection.resolve(result, "#1", true) == Error::Syntax);
+    CHECK(projection.resolve(result, "#0", false) == Error::Ordinal);
+    CHECK(projection.resolve(result, "#10", false) == Error::Ordinal);
+    CHECK(projection.resolve(result, std::string_view("\"Title\0x\"",9), true) == Error::Syntax);
+    for (auto bad : {"", "Title,", "Title, Author", "\"Title", "\"Title\\x00\"", "\"Title\\q\""})
+        CHECK(projection.resolve(result, bad, false) == Error::Syntax);
+    CHECK(result.metadata.front().label == "Title");
+    result.metadata[1].label = "TITLE";
+    for (auto name : {"title", "TITLE", "Title", "\"Title\""})
+        CHECK(projection.resolve(result, name, true) == Error::Missing);
+    CHECK(projection.order == full);
+    REQUIRE(projection.resolve(result, "#2,#1", false) == Error::None);
+    CHECK(projection.order == std::vector<uint8_t>{1,0});
 }

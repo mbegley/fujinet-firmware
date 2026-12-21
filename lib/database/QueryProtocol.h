@@ -11,7 +11,8 @@ public:
     using Bytes = std::span<const uint8_t>;
     using Frame = std::array<uint8_t, 256>;
     using Token = std::array<uint8_t, 8>;
-    enum class Operation : uint8_t { Start = 1, Open, Close, Execute, Position = 7, Append = 8, Abandon };
+    enum class Operation : uint8_t { Start = 1, Open, Close, Execute, Position = 7, Append = 8, Abandon,
+                                     Field = 65, Name, Fields, List };
     struct Header
     {
         uint8_t major = 2, minor = 0, slot = 0;
@@ -60,7 +61,16 @@ private:
         Status completed{};
         uint8_t config = 2;
 
-        Header request{}, stream{};
+        QueryProjection projection;
+        Operation upload{};
+        enum class Publication { None, Ordinary, Temporary };
+        Publication publish{};
+        ByteBuffer candidate;
+        uint32_t selected{};
+        uint16_t selectedCount{};
+
+        Header request{}, stream{}, temporaryStream{};
+        ByteBuffer temporary;
         ByteBuffer last, row;
         Status status{};
         Clock::time_point expiry = Clock::time_point::max();
@@ -69,6 +79,7 @@ private:
         void clear();
     };
     uint16_t _cleanMinutes, _uploadMinutes;
+    Error select(Channel &channel, std::string_view body);
     Error perform(Channel &channel, size_t budget);
     Error open(Channel &channel, std::string_view name);
     std::string _path, _root, _archive;

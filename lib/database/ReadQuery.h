@@ -2,13 +2,14 @@
 
 #include "ResultSnapshot.h"
 #include <chrono>
+#include <functional>
 #include <sqlite3.h>
 
 // Worker-owned. The adapter renders typed rows before publication.
 class ReadQuery
 {
 public:
-    using Renderer = int (*)(const ByteBuffer &, ByteBuffer &);
+    using Renderer = std::function<int(const ByteBuffer &, ByteBuffer &)>;
     ~ReadQuery();
     int open(const std::string &path);
     void close();
@@ -27,4 +28,12 @@ private:
     ByteBuffer _row;
     std::chrono::steady_clock::time_point _deadline;
     unsigned _ticks = 0;
+};
+
+// Empty order means the full result. Entries are zero-based snapshot columns.
+struct QueryProjection
+{
+    enum class Error { None, Syntax, Missing, Duplicate, Ordinal };
+    std::vector<uint8_t> order;
+    Error resolve(const ResultSnapshot &result, std::string_view selectors, bool singleName);
 };

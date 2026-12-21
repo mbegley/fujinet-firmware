@@ -1,4 +1,5 @@
 #include "ReadQuery.h"
+#include <algorithm>
 #include <charconv>
 #include <cmath>
 
@@ -219,4 +220,126 @@ int ReadQuery::selectRow(uint32_t position, Renderer render)
         _position = position;
     }
     return code;
+}
+
+namespace
+{
+bool identifierStart(char c)
+{
+    return c == '_' || (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z');
+}
+
+success_is_true quotedLabel(std::string_view &input, std::string &label)
+{
+    input.remove_prefix(1);
+    while (!input.empty())
+    {
+        char c = input.front();
+        input.remove_prefix(1);
+        if (c == '"')
+        {
+            if (!input.starts_with('"'))
+                RETURN_SUCCESS_AS_TRUE();
+            input.remove_prefix(1);
+        }
+        else if (c == '\\')
+        {
+            if (input.empty())
+                RETURN_ERROR_AS_FALSE();
+            c = input.front();
+            input.remove_prefix(1);
+            switch (c)
+            {
+            case 'n': c = '\n'; break;
+            case 'r': c = '\r'; break;
+            case 't': c = '\t'; break;
+            case '\\': break;
+            case 'x':
+            {
+                if (input.size() < 2)
+                    RETURN_ERROR_AS_FALSE();
+                unsigned byte{};
+                auto parsed = std::from_chars(input.data(), input.data()+2, byte, 16);
+                if (parsed.ec != std::errc{} || parsed.ptr != input.data()+2 || !byte)
+                    RETURN_ERROR_AS_FALSE();
+                c = static_cast<char>(byte);
+                input.remove_prefix(2);
+                break;
+            }
+            default:
+                RETURN_ERROR_AS_FALSE();
+            }
+        }
+        if (!c)
+            RETURN_ERROR_AS_FALSE();
+        label.push_back(c);
+    }
+    RETURN_ERROR_AS_FALSE();
+}
+}
+
+QueryProjection::Error QueryProjection::resolve(const ResultSnapshot &result, std::string_view input,
+                                               bool singleName)
+{
+    std::vector<uint8_t> selected;
+    if (input.size() > 4096)
+        return Error::Syntax;
+    for (;;)
+    {
+        if (input.empty())
+            return Error::Syntax;
+        unsigned ordinal = 0;
+        if (!singleName && input.front() == '#')
+        {
+            input.remove_prefix(1);
+            auto parsed = std::from_chars(input.data(), input.data()+input.size(), ordinal);
+            if (parsed.ec == std::errc::invalid_argument)
+                return Error::Syntax;
+            if (parsed.ec != std::errc{} || !ordinal || ordinal > result.columns)
+                return Error::Ordinal;
+            input.remove_prefix(parsed.ptr-input.data());
+        }
+        else
+        {
+            std::string label;
+            if (input.front() == '"')
+            {
+                if (quotedLabel(input, label).is_error())
+                    return Error::Syntax;
+            }
+            else
+            {
+                if (!identifierStart(input.front()))
+                    return Error::Syntax;
+                while (!input.empty() && (identifierStart(input.front()) ||
+                       (input.front() >= '0' && input.front() <= '9')))
+                {
+                    label.push_back(input.front());
+                    input.remove_prefix(1);
+                }
+            }
+            if (!input.empty() && (singleName || input.front() != ','))
+                return Error::Syntax;
+            for (size_t i = 0; i < result.metadata.size(); ++i)
+            {
+                if (sqlite3_stricmp(label.c_str(), result.metadata[i].label.c_str()) != 0)
+                    continue;
+                if (ordinal)
+                    return Error::Missing;
+                ordinal = i+1;
+            }
+            if (!ordinal)
+                return Error::Missing;
+        }
+        if (std::ranges::find(selected, ordinal-1) != selected.end())
+            return Error::Duplicate;
+        selected.push_back(ordinal-1);
+        if (input.empty())
+            break;
+        if (singleName || input.front() != ',')
+            return Error::Syntax;
+        input.remove_prefix(1);
+    }
+    order.swap(selected);
+    return Error::None;
 }

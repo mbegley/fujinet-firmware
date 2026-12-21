@@ -55,7 +55,10 @@ even in disposable console mode. Only configure files suitable for disclosure
 to all clients on a trusted private bus.
 
 Discovery and request exchange use H/T/U/Y/K. The service worker owns the query
-connections and typed snapshots. Each slot publishes one CSV row at a time.
+connections and typed snapshots. Each slot publishes one row at a time,
+as CSV or individual EOL-delimited fields. A temporary selection can have
+one additional row for replay. Named selectors use sqlite3_stricmp against
+full result labels. Ambiguous names require an ordinal or distinct alias.
 Hosts with capability $08 can send POSITION (7) with a one-based u32le
 record number. This reads the immutable snapshot without reissuing SQL.
 A failed replacement preserves the old row. Snapshot admission counts payload,

@@ -36,10 +36,13 @@ std::string normalize(std::string_view value)
     return name;
 }
 
-int renderCSV(const ByteBuffer &typed, ByteBuffer &row)
+int render(const ByteBuffer &typed, ByteBuffer &row, const QueryProjection &projection, bool fields)
 {
     constexpr char hex[] = "0123456789ABCDEF";
     QueryProtocol::Bytes input(typed);
+    struct Cell { uint8_t type; QueryProtocol::Bytes bytes; };
+    std::array<Cell, 16> cells{};
+    size_t count = 0;
     while (!input.empty())
     {
         if (input.size() < 3)
@@ -48,12 +51,23 @@ int renderCSV(const ByteBuffer &typed, ByteBuffer &row)
         u16le_t length{};
         std::memcpy(&length, input.data()+1, 2);
         input = input.subspan(3);
-        if (length > input.size())
+        if (length > input.size() || count == cells.size())
             return SQLITE_CORRUPT;
-        const auto *data = input.data();
+        cells[count++] = {type, input.first(length)};
         input = input.subspan(length);
-        if (!row.empty())
-            row.push_back(',');
+    }
+    const auto &order = projection.order;
+    size_t visible = order.empty() ? count : order.size();
+    for (size_t i = 0; i < visible; ++i)
+    {
+        size_t index = order.empty() ? i : order[i];
+        if (index >= count)
+            return SQLITE_CORRUPT;
+        auto [type, bytes] = cells[index];
+        const auto *data = bytes.data();
+        size_t length = bytes.size();
+        if (i)
+            row.push_back(fields ? 0x9b : ',');
         if (type == 'N')
             row.insert(row.end(), {'\\', 'N'});
         else if (type == 'F')
@@ -66,13 +80,13 @@ int renderCSV(const ByteBuffer &typed, ByteBuffer &row)
         else
         {
             bool blob = type == 'B';
-            bool quoted = !blob && (!length || std::memchr(data, ',', length) ||
+            bool quoted = !fields && !blob && (!length || std::memchr(data, ',', length) ||
                                     std::memchr(data, '"', length));
             if (quoted)
                 row.push_back('"');
             if (blob)
                 row.insert(row.end(), {'\\','B'});
-            for (int pos = 0; pos < length; ++pos)
+            for (size_t pos = 0; pos < length; ++pos)
             {
                 uint8_t byte = data[pos];
                 if (blob || byte < 32 || byte > 126)
@@ -92,7 +106,7 @@ int renderCSV(const ByteBuffer &typed, ByteBuffer &row)
                 }
                 else
                 {
-                    if (byte == '"' || byte == '\\')
+                    if ((!fields && byte == '"') || byte == '\\')
                         row.push_back(byte);
                     row.push_back(byte);
                 }
@@ -145,6 +159,7 @@ void QueryProtocol::expire()
         channel.expired = true;
         channel.open = false;
         channel.row.clear();
+        channel.temporary.clear();
         channel.status = {};
         channel.status.header = channel.request;
         channel.status.header.flags = 3;
@@ -157,6 +172,9 @@ void QueryProtocol::Channel::clear()
 {
     query.close();
     config = 2;
+    projection.order.clear();
+    candidate.clear();
+    upload = {};
     database.clear();
     prefix.clear();
 }
@@ -247,7 +265,7 @@ success_is_true QueryProtocol::read(char command, uint16_t aux, Frame &frame, si
         frame[1] = 'D';
         frame[2] = 2;
         std::copy(_challenge.begin(), _challenge.end(), frame.begin()+4);
-        frame[12] = 15;
+        frame[12] = 127;
         frame[20] = control;
         u16le_t maximum{};
         maximum = frame.size();
@@ -279,16 +297,18 @@ success_is_true QueryProtocol::read(char command, uint16_t aux, Frame &frame, si
     if (command != 'Y' || slot >= control)
         RETURN_ERROR_AS_FALSE();
     auto &channel = _channels[slot];
-    size_t offset = (aux % 4096) * 224U;
-    if (channel.busy || offset >= channel.row.size())
+    bool temporary = aux & 0x800;
+    const auto &row = temporary ? channel.temporary : channel.row;
+    size_t offset = (aux % 2048) * 224U;
+    if (channel.busy || offset >= row.size())
         RETURN_ERROR_AS_FALSE();
-    Header header = channel.stream;
+    Header header = temporary ? channel.temporaryStream : channel.stream;
     header.offset = offset;
-    header.total = channel.row.size();
-    header.size = std::min<size_t>(224, channel.row.size()-offset);
-    header.flags = offset + header.size == channel.row.size();
+    header.total = row.size();
+    header.size = std::min<size_t>(224, row.size()-offset);
+    header.flags = offset + header.size == row.size();
     std::memcpy(frame.data(), &header, sizeof(header));
-    std::copy_n(channel.row.begin()+offset, header.size, frame.begin()+sizeof(header));
+    std::copy_n(row.begin()+offset, header.size, frame.begin()+sizeof(header));
     size = frame.size();
     channel.touch();
     RETURN_SUCCESS_AS_TRUE();
@@ -340,6 +360,7 @@ QueryProtocol::Error QueryProtocol::perform(Channel &channel, size_t budget)
 {
     std::string_view body(reinterpret_cast<const char *>(channel.last.data()+sizeof(Header)), channel.request.size);
     if (channel.request.operation != Operation::Execute && channel.request.operation != Operation::Append &&
+        channel.request.operation != Operation::List &&
         channel.request.offset)
         return Error::Request;
     switch (channel.request.operation)
@@ -351,7 +372,7 @@ QueryProtocol::Error QueryProtocol::perform(Channel &channel, size_t budget)
         channel.completed.header.session = freshToken();
         return Error::None;
     case Operation::Open:
-        if (body.empty() || static_cast<uint8_t>(body.front()) > 3)
+        if (body.empty() || (body.front() & ~35))
             return Error::Unsupported;
         channel.config = body.front() | 2;
         return open(channel, body.substr(1));
@@ -361,7 +382,9 @@ QueryProtocol::Error QueryProtocol::perform(Channel &channel, size_t budget)
         if (body.size() != sizeof(position) || !channel.prefix.empty())
             return Error::Request;
         std::memcpy(&position, body.data(), sizeof(position));
-        int code = channel.query.selectRow(position, renderCSV);
+        int code = channel.query.selectRow(position, [&](const auto &typed, auto &row) {
+            return render(typed, row, channel.projection, channel.config & 32);
+        });
         if (code == SQLITE_RANGE)
             return Error::Position;
         return code == SQLITE_OK ? Error::None : Error::Storage;
@@ -376,19 +399,31 @@ QueryProtocol::Error QueryProtocol::perform(Channel &channel, size_t budget)
             return Error::Request;
         channel.prefix.clear();
         return Error::None;
+    case Operation::Field:
+    case Operation::Name:
+    case Operation::Fields:
+        return select(channel, body);
+    case Operation::List:
     case Operation::Append:
     case Operation::Execute:
         break;
     default:
         return Error::Unsupported;
     }
-    if (channel.request.offset != channel.prefix.size() || channel.prefix.size()+body.size() > 4096 ||
+    auto domain = channel.request.operation == Operation::List ? Operation::List : Operation::Append;
+    if ((!channel.prefix.empty() && channel.upload != domain) ||
+        channel.request.offset != channel.prefix.size() || channel.prefix.size()+body.size() > 4096 ||
         std::any_of(body.begin(), body.end(), [](unsigned char byte){ return byte < 32 || byte > 126; }))
         return Error::Request;
+    channel.upload = domain;
     channel.prefix.append(body);
-    if (channel.request.operation == Operation::Append)
+    if (channel.request.operation != Operation::Execute)
         return Error::None;
-    int code = channel.query.execute(channel.prefix, budget, renderCSV);
+    int code = channel.query.execute(channel.prefix, budget, [&](const auto &typed, auto &row) {
+        return render(typed, row, {}, channel.config & 32);
+    });
+    if (code == SQLITE_OK)
+        channel.projection.order.clear();
     channel.prefix.clear();
     channel.completed.sqlite = code;
     if (code == SQLITE_TOOBIG)
@@ -411,6 +446,7 @@ void QueryProtocol::process(size_t legacyBytes)
         used += other.query.bytes();
     constexpr size_t pool = 2 * 1024 * 1024;
     constexpr size_t global = ResultSnapshot::quota + pool;
+    channel.publish = {};
     auto error = perform(channel, std::min<size_t>({1024 * 1024, pool - std::min(pool, used),
                                                   global - std::min(global, used + legacyBytes)}));
     auto &header = completed.header;
@@ -427,7 +463,12 @@ void QueryProtocol::process(size_t legacyBytes)
         completed.flags |= result->count ? 4 : 6;
         completed.position = channel.query.position();
         completed.count = result->count;
-        completed.columns = result->columns;
+        completed.columns = channel.projection.order.empty() ? result->columns : channel.projection.order.size();
+        if (channel.publish == Channel::Publication::Temporary)
+        {
+            completed.position = channel.selected;
+            completed.columns = channel.selectedCount;
+        }
         completed.column = result->count ? 1 : 0;
     }
 }
@@ -449,6 +490,7 @@ void QueryProtocol::deliver()
             old.busy = old.open = old.expired = false;
             old.last.clear();
             old.row.clear();
+            old.temporary.clear();
             old.expiry = Clock::time_point::max();
         }
         _active = idle;
@@ -467,14 +509,24 @@ void QueryProtocol::deliver()
             channel.open = true;
         if (channel.request.operation == Operation::Close)
             channel.open = false;
-        if (channel.request.operation == Operation::Execute ||
-            channel.request.operation == Operation::Position || !channel.open)
+        if (channel.request.operation == Operation::Abandon)
+            channel.temporary.clear();
+        if (channel.publish == Channel::Publication::Temporary)
         {
+            channel.temporaryStream = channel.request;
+            channel.temporary = std::move(channel.candidate);
+        }
+        else if (channel.publish == Channel::Publication::Ordinary ||
+                 channel.request.operation == Operation::Execute ||
+                 channel.request.operation == Operation::Position || !channel.open)
+        {
+            channel.temporary.clear();
             channel.stream = channel.request;
             channel.row = channel.query.takeRow();
         }
     }
-    channel.status.header.total = channel.row.size();
+    channel.status.header.total = channel.publish == Channel::Publication::Temporary
+        ? channel.temporary.size() : channel.row.size();
     channel.touch();
     for (unsigned step = 1; step < control; ++step)
     {
@@ -486,4 +538,74 @@ void QueryProtocol::deliver()
         }
     }
     _active = idle;
+}
+
+QueryProtocol::Error QueryProtocol::select(Channel &channel, std::string_view body)
+{
+    if (body.size() != 6 || (!channel.prefix.empty() && channel.upload != Operation::List))
+        return Error::Request;
+    std::string list;
+    list.swap(channel.prefix);
+    u32le_t position{};
+    u16le_t action{};
+    std::memcpy(&position, body.data(), sizeof(position));
+    std::memcpy(&action, body.data()+4, sizeof(action));
+    auto result = channel.query.result();
+    if (!result || !position || position > result->count)
+        return Error::Position;
+
+    QueryProjection projection;
+    auto op = channel.request.operation;
+    bool temporary = op == Operation::Field || !action;
+    if (op == Operation::Field)
+    {
+        const auto &visible = channel.projection.order;
+        if (!list.empty())
+            return Error::Request;
+        if (!action || action > (visible.empty() ? result->columns : visible.size()))
+            return Error::Position;
+        projection.order.push_back(visible.empty() ? action-1 : visible[action-1]);
+    }
+    else if (action == 2 && op == Operation::Fields)
+    {
+        if (!list.empty())
+            return Error::Request;
+    }
+    else
+    {
+        if (action > 1)
+            return Error::Request;
+        using Lookup = QueryProjection::Error;
+        switch (projection.resolve(*result, list, op == Operation::Name))
+        {
+        case Lookup::Syntax: return Error::Request;
+        case Lookup::Ordinal: return Error::Position;
+        case Lookup::Missing: return Error::Missing;
+        case Lookup::Duplicate: return Error::Conflict;
+        case Lookup::None: break;
+        }
+    }
+    if (temporary)
+    {
+        ByteBuffer typed;
+        if (result->readRow(position, typed).is_error())
+            return Error::Storage;
+        channel.candidate.clear();
+        if (render(typed, channel.candidate, projection, true) != SQLITE_OK)
+            return Error::Limit;
+        channel.selected = position;
+        channel.selectedCount = projection.order.size();
+        channel.publish = Channel::Publication::Temporary;
+    }
+    else
+    {
+        int code = channel.query.selectRow(position, [&](const auto &typed, auto &row) {
+            return render(typed, row, projection, channel.config & 32);
+        });
+        if (code != SQLITE_OK)
+            return code == SQLITE_TOOBIG ? Error::Limit : Error::Storage;
+        channel.projection = std::move(projection);
+        channel.publish = Channel::Publication::Ordinary;
+    }
+    return Error::None;
 }
