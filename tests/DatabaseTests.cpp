@@ -2,6 +2,7 @@
 #include <doctest/doctest.h>
 #include "fnDatabase.h"
 #include "DatabaseService.h"
+#include "QueryText.h"
 #include <algorithm>
 #include <filesystem>
 #include <random>
@@ -311,6 +312,82 @@ TEST_CASE("Fixed query refuses a view and a missing table")
     }
 }
 
+TEST_CASE("Text metadata follows the projected snapshot and delivered framing")
+{
+    Fixture fixture;
+    fixture.create("CREATE TABLE t(a TEXT); INSERT INTO t VALUES('a,b')");
+    ReadQuery query;
+    REQUIRE(query.open(fixture.path) == SQLITE_OK);
+    auto csv = [](const auto &typed, auto &row) { return QueryText::render(typed, row, {}, false); };
+    REQUIRE(query.execute("SELECT a AS Label, NULL AS LABEL, 1.0, x'009b', '', 'é', '\\N' FROM t "
+                          "UNION ALL SELECT 1, 2, 3, 4, 5, 6, 7", 65536, csv) == SQLITE_OK);
+    sqlite3 *writer = nullptr;
+    REQUIRE(sqlite3_open(fixture.path.c_str(), &writer) == SQLITE_OK);
+    REQUIRE(sqlite3_exec(writer, "UPDATE t SET a='changed'", nullptr, nullptr, nullptr) == SQLITE_OK);
+    REQUIRE(sqlite3_close(writer) == SQLITE_OK);
+
+    QueryProjection view;
+    QueryText::Cursor cursor{1, 4, 0, 2, 2, "books"};
+    ByteBuffer out;
+    using Issue = QueryText::Error;
+    auto check = [&](int category, int property, std::string_view selector, std::string expected) {
+        INFO(category << "." << property << " " << selector);
+        REQUIRE(QueryText::inspect(query.result(), view, cursor, category, property, selector, out) == Issue::None);
+        CHECK(std::string(out.begin(), out.end()) == expected+'\x9b');
+    };
+    check(3, 5, "", "Label");
+    check(3, 6, "", "TEXT");
+    check(3, 6, "c=3", "\\N");
+    check(3, 8, "", "\\N");
+    check(3, 7, "r=2", "INTEGER");
+    check(3, 7, "c=2", "NULL");
+    check(3, 7, "c=3", "REAL");
+    check(3, 7, "c=4", "BLOB");
+    check(3, 7, "c=5", "TEXT");
+    check(3, 10, "", "3");
+    check(3, 11, "", "5");
+    check(3, 12, "", "1");
+    check(3, 10, "c=2", "0");
+    check(3, 10, "c=3", "1");
+    check(3, 11, "c=3", "3");
+    check(3, 11, "c=4", "6");
+    check(3, 11, "c=5", "2");
+    check(3, 10, "c=6", "2");
+    check(3, 11, "c=6", "8");
+    check(3, 11, "c=7", "3");
+    check(2, 2, "", "10");
+    check(2, 3, "", std::to_string(query.takeRow().size()));
+    view.order = {1, 0};
+    cursor.delivered = 0;
+    check(3, 2, "", "2\x9b" "0\x9b" "LABEL\x9b" "Label");
+    check(1, 11, "", "7");
+    check(3, 1, "", "2");
+    check(2, 2, "", "3");
+    check(2, 3, "", "9");
+    CHECK(QueryText::inspect(query.result(), view, cursor, 3, 17, "r=1", out) == Issue::Request);
+    CHECK(QueryText::inspect(query.result(), view, cursor, 3, 2, "s=3", out) == Issue::Position);
+    CHECK(QueryText::inspect(query.result(), view, cursor, 3, 2, "n=33", out) == Issue::Request);
+    view.order.clear();
+    REQUIRE(query.execute("SELECT printf('%.4096c',char(34)) AS wide", 65536, {}) == SQLITE_OK);
+    cursor.flags = 0xc2;
+    check(3, 4, "", "0");
+    check(3, 5, "c=1", "wide");
+    check(3, 10, "c=1", "4096");
+    check(2, 2, "", "4096");
+    CHECK(QueryText::inspect(query.result(), view, cursor, 2, 3, "", out) == Issue::Limit);
+    cursor.flags = 0;
+    std::string longLabel(1893, '\t');
+    longLabel.append(1100, '\1');
+    REQUIRE(query.execute("SELECT 1 AS \"" + longLabel + "\",2 AS \"\\N\"", 65536, csv) == SQLITE_OK);
+    check(3, 2, "s=2,n=32", "1\x9b" "0\x9b" "\\\\N");
+    REQUIRE(QueryText::inspect(query.result(), view, cursor, 3, 2, "", out) == Issue::None);
+    CHECK(out.size() == 8191);
+    CHECK(out[0] == '1');
+    CHECK(out[2] == '2');
+    REQUIRE(query.execute("SELECT 1 AS \"" + std::string(2048, '\1') + "\"", 65536, csv) == SQLITE_OK);
+    CHECK(QueryText::inspect(query.result(), view, cursor, 3, 2, "", out) == Issue::Limit);
+}
+
 TEST_CASE("Query protocol fences generations and preserves the last published row")
 {
     Fixture fixture;
@@ -322,7 +399,8 @@ TEST_CASE("Query protocol fences generations and preserves the last published ro
     size_t length = 0;
     REQUIRE(protocol.read('H', 0, response, length).is_success());
     CHECK(length == 32);
-    CHECK(response[12] == 127);
+    CHECK(response[12] == 255);
+    CHECK(response[13] == 1);
     CHECK(response[20] == 8);
     QueryProtocol::Header header;
     header.operation = Operation::Start;
@@ -611,6 +689,26 @@ TEST_CASE("Eight independent Q slots share admission, expiry and a reset fence")
     REQUIRE(protocol.read('Y', 4*4096, reply, size).is_success());
     CHECK(std::string_view(reinterpret_cast<const char *>(reply.data()+32), 9) == "\\B009B,\\B");
     CHECK(protocol.read('Y', 4*4096+2048, reply, size).is_error());
+    auto metadata = queue(4, Op::Meta, 9, std::string_view("\3\4\1\0\1\0\0", 7));
+    complete(4);
+    REQUIRE(protocol.read('Y', 4*4096+2048, reply, size).is_success());
+    CHECK(reply[32] == '2');
+    REQUIRE(protocol.receive(metadata).is_success());
+    CHECK_FALSE(protocol.pending());
+    metadata[36] = 2;
+    CHECK(protocol.receive(metadata).is_error());
+    queue(4, Op::Meta, 10, std::string_view("\3\4\2\0\1\0\0", 7));
+    complete(4, 11);
+    auto config = queue(4, Op::Config, 11, std::string_view("\2\x20\1\0\1\0\0", 7));
+    complete(4);
+    CHECK(reply[33] == 34);
+    REQUIRE(protocol.receive(config).is_success());
+    CHECK_FALSE(protocol.pending());
+    REQUIRE(protocol.read('Y', 4*4096, reply, size).is_success());
+    CHECK(reply[3] == 70);
+    CHECK(reply[38] == 155);
+    REQUIRE(protocol.read('Y', 6*4096, reply, size).is_success());
+    CHECK(reply == selected);
     auto late = queue(6, Op::Position, 6, std::string_view("\3\0\0\0", 4));
     queue(7, Op::Close, 4, "");
     protocol.process(0);

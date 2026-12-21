@@ -1,0 +1,357 @@
+#include "QueryText.h"
+#include <charconv>
+#include <span>
+
+namespace QueryText
+{
+namespace
+{
+int escape(ByteBuffer &row, const uint8_t *data, size_t length, bool fields, bool blob)
+{
+    constexpr char hex[] = "0123456789ABCDEF";
+    bool quoted = !fields && !blob && (!length || std::memchr(data, ',', length) ||
+                            std::memchr(data, '"', length));
+    if (quoted)
+        row.push_back('"');
+    if (blob)
+        row.insert(row.end(), {'\\','B'});
+    for (size_t pos = 0; pos < length; ++pos)
+    {
+        if (row.size() >= ResultSnapshot::maxRow)
+            return SQLITE_TOOBIG;
+        uint8_t byte = data[pos];
+        if (blob || byte < 32 || byte > 126)
+        {
+            if (!blob)
+            {
+                row.push_back('\\');
+                if (byte == 9 || byte == 10 || byte == 13)
+                {
+                    row.push_back(byte == 9 ? 't' : byte == 10 ? 'n' : 'r');
+                    continue;
+                }
+                row.push_back('x');
+            }
+            row.push_back(hex[byte / 16]);
+            row.push_back(hex[byte % 16]);
+        }
+        else
+        {
+            if ((!fields && byte == '"') || byte == '\\')
+                row.push_back(byte);
+            row.push_back(byte);
+        }
+    }
+    if (quoted)
+        row.push_back('"');
+    return row.size() < ResultSnapshot::maxRow ? SQLITE_OK : SQLITE_TOOBIG;
+}
+}
+
+int render(const ByteBuffer &typed, ByteBuffer &row, const QueryProjection &projection, bool fields,
+           Geometry *geometry)
+{
+    std::span<const uint8_t> input(typed);
+    struct Cell { uint8_t type; std::span<const uint8_t> bytes; };
+    std::array<Cell, 16> cells{};
+    size_t count = 0;
+    while (!input.empty())
+    {
+        if (input.size() < 3)
+            return SQLITE_CORRUPT;
+        uint8_t type = input.front();
+        u16le_t length{};
+        std::memcpy(&length, input.data()+1, 2);
+        input = input.subspan(3);
+        if (length > input.size() || count == cells.size())
+            return SQLITE_CORRUPT;
+        cells[count++] = {type, input.first(length)};
+        input = input.subspan(length);
+    }
+    const auto &order = projection.order;
+    size_t visible = order.empty() ? count : order.size();
+    for (size_t i = 0; i < visible; ++i)
+    {
+        size_t index = order.empty() ? i : order[i];
+        if (index >= count)
+            return SQLITE_CORRUPT;
+        auto [type, bytes] = cells[index];
+        const auto *data = bytes.data();
+        size_t length = bytes.size();
+        if (i)
+            row.push_back(fields ? 0x9b : ',');
+        size_t start = row.size();
+        if (type == 'N')
+            row.insert(row.end(), {'\\', 'N'});
+        else if (type == 'F')
+        {
+            row.insert(row.end(), data, data+length);
+            std::string_view number(reinterpret_cast<const char *>(data), length);
+            if (number.find_first_of(".eE") == std::string_view::npos)
+                row.insert(row.end(), {'.','0'});
+        }
+        else
+        {
+            bool blob = type == 'B';
+            if (escape(row, data, length, fields, blob) != SQLITE_OK)
+                return SQLITE_TOOBIG;
+        }
+        if (geometry)
+            (*geometry)[i] = {type, length, start, row.size()};
+        if (row.size() >= ResultSnapshot::maxRow)
+            return SQLITE_TOOBIG;
+    }
+    row.push_back(0x9b);
+    return SQLITE_OK;
+}
+
+namespace
+{
+struct Selectors
+{
+    unsigned row = 0, column = 0, start = 1, count = 16;
+    Error parse(std::string_view text, std::string_view allowed)
+    {
+        std::string_view keys = "rcsn";
+        unsigned *values[] = {&row, &column, &start, &count};
+        while (!text.empty())
+        {
+            auto index = keys.find(text.front());
+            if (text.size() < 3 || text[1] != '=' || index == keys.npos ||
+                !values[index] || allowed.find(text.front()) == allowed.npos)
+                return Error::Request;
+            unsigned value{};
+            auto end = text.data()+text.size();
+            auto number = std::from_chars(text.data()+2, end, value);
+            if (number.ec != std::errc{} || (index == 3 && (value == 0 || value > 32)))
+                return Error::Request;
+            if (!value)
+                return Error::Position;
+            *values[index] = value;
+            values[index] = nullptr;
+            if (number.ptr == end)
+                break;
+            if (*number.ptr != ',' || number.ptr+1 == end)
+                return Error::Request;
+            text.remove_prefix(number.ptr+1-text.data());
+        }
+        return Error::None;
+    }
+};
+
+Error scalar(ByteBuffer &out, std::string_view value)
+{
+    if (value.size() >= ResultSnapshot::maxRow)
+        return Error::Limit;
+    out.assign(value.begin(), value.end());
+    out.push_back(0x9b);
+    return Error::None;
+}
+
+// Use the same escaping and limit as a single field.
+Error label(ByteBuffer &out, std::string_view value)
+{
+    if (value.size() >= ResultSnapshot::maxRow)
+        return Error::Limit;
+    out.clear();
+    if (escape(out, reinterpret_cast<const uint8_t *>(value.data()), value.size(), true, false) != SQLITE_OK)
+        return Error::Limit;
+    out.push_back(0x9b);
+    return Error::None;
+}
+
+const char *typeName(uint8_t tag)
+{
+    switch (tag)
+    {
+    case 'I': return "INTEGER";
+    case 'F': return "REAL";
+    case 'T': return "TEXT";
+    case 'B': return "BLOB";
+    case 'N': return "NULL";
+    default: return "\\N";
+    }
+}
+}
+
+Error inspect(const ResultSnapshot *result, const QueryProjection &projection, Cursor cursor,
+              uint8_t category, uint8_t property, std::string_view suffix, ByteBuffer &response)
+{
+    std::string_view allowed;
+    switch (category)
+    {
+    case 1:
+        if (!property || (property > 4 && property != 11))
+            return Error::Unsupported;
+        break;
+    case 2:
+        if (property == 2 || property == 3)
+            allowed = "r";
+        else if (property != 1 && property != 7)
+            return Error::Unsupported;
+        break;
+    case 3:
+        if (!property || (property > 13 && property != 17))
+            return Error::Unsupported;
+        if (property == 2)
+            allowed = "sn";
+        else if (property == 5 || property == 6 || property == 8)
+            allowed = "c";
+        else if (property == 7 || (property >= 9 && property <= 11))
+            allowed = "rc";
+        break;
+    case 6:
+        if (!property || property > 7)
+            return Error::Unsupported;
+        break;
+    default:
+        return Error::Unsupported;
+    }
+    Selectors args;
+    if (auto error = args.parse(suffix, allowed); error != Error::None)
+        return error;
+
+    auto number = [&](size_t value) { return scalar(response, std::to_string(value)); };
+    auto unknown = [&]() { return scalar(response, "\\N"); };
+    if (category == 6)
+    {
+        switch (property)
+        {
+        case 1: return scalar(response, cursor.database);
+        case 2: return number(cursor.state);
+        case 3: case 4: return number(0);
+        case 5: case 6: return number(1);
+        case 7: return number(cursor.config);
+        }
+    }
+    if (!result)
+    {
+        if (!suffix.empty() || (category == 3 && property == 2))
+            return Error::Position;
+        if ((category == 1 && (property == 2 || property == 4)) ||
+            (category == 2 && property == 1) || (category == 3 && (property == 3 || property == 4)))
+            return number(0);
+        return unknown();
+    }
+    auto &order = projection.order;
+    size_t visible = order.empty() ? result->columns : order.size();
+    if (args.column > visible || args.row > result->count || args.start > visible)
+        return Error::Position;
+    auto column = [&](size_t n) -> const ResultSnapshot::Column & {
+        return result->metadata[order.empty() ? n-1 : order[n-1]];
+    };
+    if (category == 1)
+    {
+        switch (property)
+        {
+        case 1: return number(result->count);
+        case 2: return number(cursor.position);
+        case 3: return number(!result->count);
+        case 4: return number((cursor.flags & 2) != 0);
+        case 11: return number(result->columns);
+        }
+    }
+    if (category == 2 && property == 1)
+        return number(cursor.position);
+    if (category == 2 && property == 7)
+        return number((cursor.flags & 128) != 0);
+    if (category == 3 && property == 1)
+        return number(visible);
+    if (category == 3 && property == 2)
+    {
+        // At most 16 columns, so both decimal header records fit in six bytes.
+        response.clear();
+        unsigned next = args.start;
+        while (next <= visible && next-args.start < args.count)
+        {
+            ByteBuffer item;
+            auto error = label(item, column(next).label);
+            auto count = std::to_string(next-args.start+1);
+            auto resume = std::to_string(next == visible ? 0 : next+1);
+            if (error != Error::None || response.size()+item.size()+count.size()+resume.size()+2 > ResultSnapshot::maxRow)
+                break;
+            response.insert(response.end(), item.begin(), item.end());
+            ++next;
+        }
+        if (next == args.start)
+            return Error::Limit;
+        auto header = std::to_string(next-args.start)+'\x9b'+std::to_string(next > visible ? 0 : next)+'\x9b';
+        response.insert(response.begin(), header.begin(), header.end());
+        return Error::None;
+    }
+    if (category == 3 && property == 13)
+        return number((cursor.flags & 64) != 0);
+
+    // A sequential EOL advances the logical row before the next POSITION.
+    bool exhausted = (cursor.flags & 2) || ((cursor.flags & 128) && !(cursor.config & 1));
+    size_t delivered = cursor.flags & 128 ? 0 : cursor.delivered;
+    unsigned position = args.row ? args.row : cursor.position;
+    Geometry geometry{};
+    ByteBuffer encoded;
+    size_t current = 0;
+    auto measure = [&](unsigned row, bool fields) {
+        ByteBuffer typed;
+        if (result->readRow(row, typed).is_error())
+            return Error::Storage;
+        encoded.clear();
+        return render(typed, encoded, projection, fields, &geometry) == SQLITE_OK
+            ? Error::None : Error::Limit;
+    };
+    bool fields = cursor.config & 32;
+    if (cursor.position && !exhausted && !args.column && category == 3)
+    {
+        if (auto error = measure(cursor.position, fields); error != Error::None)
+            return error;
+        for (size_t i = 0; i < visible; ++i)
+            if (delivered <= geometry[i].end)
+            {
+                current = i+1;
+                break;
+            }
+        if (!current)
+            return Error::Position;
+    }
+    size_t selected = args.column ? args.column : current;
+    if (category == 3)
+    {
+        if (property == 3)
+            return number(current);
+        if (property == 4)
+            return number(current ? visible-current+1 : 0);
+        if (!selected || property == 8)
+            return unknown();
+        const auto &meta = column(selected);
+        if (property == 5)
+            return label(response, meta.label);
+        if (property == 6)
+            return meta.declared.empty() ? unknown() : label(response, meta.declared);
+    }
+    if (!position)
+        return unknown();
+    if (encoded.empty() || position != cursor.position)
+    {
+        // Raw sizes and tags remain available even if CSV quoting would overflow.
+        bool raw = category == 2 ? property == 2 : property != 11;
+        if (auto error = measure(position, fields || raw); error != Error::None)
+            return error;
+    }
+    if (category == 2)
+    {
+        size_t raw = 0;
+        for (auto &field : geometry)
+            raw += field.raw;
+        return number(property == 2 ? raw : encoded.size());
+    }
+    const auto &field = geometry[selected-1];
+    switch (property)
+    {
+    case 7: return scalar(response, typeName(field.tag));
+    case 9: return number(field.tag == 'N');
+    case 10: return number(field.raw);
+    case 11: return number(field.end-field.start);
+    case 12: return number(field.end-delivered);
+    case 17: return number(delivered-field.start);
+    default: return Error::Unsupported;
+    }
+}
+}

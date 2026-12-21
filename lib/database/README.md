@@ -66,6 +66,13 @@ index and metadata against 1 MiB per candidate and 2 MiB shared across all slots
 including replacements. The console retains 4 MiB within a combined 6 MiB.
 SQLite working memory and bounded transfer buffers are separate.
 
+Capability $80 enables read-only metadata (69). $0100 enables text configuration
+(70). The host supplies the logical row, delivered byte count and boundary flags.
+The worker measures visible fields in the snapshot using the same renderer as
+ordinary reads. Inspection and configuration reads use the temporary selection
+buffer. Changing modes replaces an active row only after rendering succeeds.
+A new SELECT resets projection and retains the channel's read-only configuration.
+
 `FUJINET_QUERY_IDLE_MINUTES` and `FUJINET_QUERY_UPLOAD_MINUTES` accept positive
 decimal minutes up to 65535. Defaults are 60 and 5. An incomplete server upload
 uses the shorter interval. These settings leave legacy clients unchanged.

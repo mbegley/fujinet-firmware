@@ -1,5 +1,6 @@
 #include "QueryProtocol.h"
 #include "DatabaseCatalog.h"
+#include "QueryText.h"
 #include <algorithm>
 #include <charconv>
 #include <cstdlib>
@@ -36,90 +37,6 @@ std::string normalize(std::string_view value)
     return name;
 }
 
-int render(const ByteBuffer &typed, ByteBuffer &row, const QueryProjection &projection, bool fields)
-{
-    constexpr char hex[] = "0123456789ABCDEF";
-    QueryProtocol::Bytes input(typed);
-    struct Cell { uint8_t type; QueryProtocol::Bytes bytes; };
-    std::array<Cell, 16> cells{};
-    size_t count = 0;
-    while (!input.empty())
-    {
-        if (input.size() < 3)
-            return SQLITE_CORRUPT;
-        uint8_t type = input.front();
-        u16le_t length{};
-        std::memcpy(&length, input.data()+1, 2);
-        input = input.subspan(3);
-        if (length > input.size() || count == cells.size())
-            return SQLITE_CORRUPT;
-        cells[count++] = {type, input.first(length)};
-        input = input.subspan(length);
-    }
-    const auto &order = projection.order;
-    size_t visible = order.empty() ? count : order.size();
-    for (size_t i = 0; i < visible; ++i)
-    {
-        size_t index = order.empty() ? i : order[i];
-        if (index >= count)
-            return SQLITE_CORRUPT;
-        auto [type, bytes] = cells[index];
-        const auto *data = bytes.data();
-        size_t length = bytes.size();
-        if (i)
-            row.push_back(fields ? 0x9b : ',');
-        if (type == 'N')
-            row.insert(row.end(), {'\\', 'N'});
-        else if (type == 'F')
-        {
-            row.insert(row.end(), data, data+length);
-            std::string_view number(reinterpret_cast<const char *>(data), length);
-            if (number.find_first_of(".eE") == std::string_view::npos)
-                row.insert(row.end(), {'.','0'});
-        }
-        else
-        {
-            bool blob = type == 'B';
-            bool quoted = !fields && !blob && (!length || std::memchr(data, ',', length) ||
-                                    std::memchr(data, '"', length));
-            if (quoted)
-                row.push_back('"');
-            if (blob)
-                row.insert(row.end(), {'\\','B'});
-            for (size_t pos = 0; pos < length; ++pos)
-            {
-                uint8_t byte = data[pos];
-                if (blob || byte < 32 || byte > 126)
-                {
-                    if (!blob)
-                    {
-                        row.push_back('\\');
-                        if (byte == 9 || byte == 10 || byte == 13)
-                        {
-                            row.push_back(byte == 9 ? 't' : byte == 10 ? 'n' : 'r');
-                            continue;
-                        }
-                        row.push_back('x');
-                    }
-                    row.push_back(hex[byte / 16]);
-                    row.push_back(hex[byte % 16]);
-                }
-                else
-                {
-                    if ((!fields && byte == '"') || byte == '\\')
-                        row.push_back(byte);
-                    row.push_back(byte);
-                }
-            }
-            if (quoted)
-                row.push_back('"');
-        }
-        if (row.size() >= ResultSnapshot::maxRow)
-            return SQLITE_TOOBIG;
-    }
-    row.push_back(0x9b);
-    return SQLITE_OK;
-}
 }
 
 QueryProtocol::QueryProtocol(const char *path, const char *root, const char *archive)
@@ -172,6 +89,8 @@ void QueryProtocol::Channel::clear()
 {
     query.close();
     config = 2;
+    sqlState = 0;
+    sqlCode = 0;
     projection.order.clear();
     candidate.clear();
     upload = {};
@@ -265,7 +184,8 @@ success_is_true QueryProtocol::read(char command, uint16_t aux, Frame &frame, si
         frame[1] = 'D';
         frame[2] = 2;
         std::copy(_challenge.begin(), _challenge.end(), frame.begin()+4);
-        frame[12] = 127;
+        frame[12] = 255;
+        frame[13] = 1;
         frame[20] = control;
         u16le_t maximum{};
         maximum = frame.size();
@@ -376,6 +296,9 @@ QueryProtocol::Error QueryProtocol::perform(Channel &channel, size_t budget)
             return Error::Unsupported;
         channel.config = body.front() | 2;
         return open(channel, body.substr(1));
+    case Operation::Meta:
+    case Operation::Config:
+        return inspect(channel, body);
     case Operation::Position:
     {
         u32le_t position{};
@@ -383,7 +306,7 @@ QueryProtocol::Error QueryProtocol::perform(Channel &channel, size_t budget)
             return Error::Request;
         std::memcpy(&position, body.data(), sizeof(position));
         int code = channel.query.selectRow(position, [&](const auto &typed, auto &row) {
-            return render(typed, row, channel.projection, channel.config & 32);
+            return QueryText::render(typed, row, channel.projection, channel.config & 32);
         });
         if (code == SQLITE_RANGE)
             return Error::Position;
@@ -420,7 +343,7 @@ QueryProtocol::Error QueryProtocol::perform(Channel &channel, size_t budget)
     if (channel.request.operation != Operation::Execute)
         return Error::None;
     int code = channel.query.execute(channel.prefix, budget, [&](const auto &typed, auto &row) {
-        return render(typed, row, {}, channel.config & 32);
+        return QueryText::render(typed, row, {}, channel.config & 32);
     });
     if (code == SQLITE_OK)
         channel.projection.order.clear();
@@ -452,6 +375,13 @@ void QueryProtocol::process(size_t legacyBytes)
     auto &header = completed.header;
     header.flags = error == Error::None ? 2 : 3;
     header.error = static_cast<uint8_t>(error);
+    if (channel.request.operation == Operation::Execute)
+    {
+        channel.sqlState = header.flags;
+        channel.sqlCode = completed.sqlite;
+    }
+    else if (channel.request.operation == Operation::Meta || channel.request.operation == Operation::Config)
+        completed.sqlite = channel.sqlCode;
     header.offset = channel.prefix.size();
     header.size = 32;
     completed.outcome = header.flags - 1;
@@ -464,7 +394,7 @@ void QueryProtocol::process(size_t legacyBytes)
         completed.position = channel.query.position();
         completed.count = result->count;
         completed.columns = channel.projection.order.empty() ? result->columns : channel.projection.order.size();
-        if (channel.publish == Channel::Publication::Temporary)
+        if (channel.publish == Channel::Publication::Temporary && channel.request.operation < Operation::Meta)
         {
             completed.position = channel.selected;
             completed.columns = channel.selectedCount;
@@ -591,7 +521,7 @@ QueryProtocol::Error QueryProtocol::select(Channel &channel, std::string_view bo
         if (result->readRow(position, typed).is_error())
             return Error::Storage;
         channel.candidate.clear();
-        if (render(typed, channel.candidate, projection, true) != SQLITE_OK)
+        if (QueryText::render(typed, channel.candidate, projection, true) != SQLITE_OK)
             return Error::Limit;
         channel.selected = position;
         channel.selectedCount = projection.order.size();
@@ -600,12 +530,80 @@ QueryProtocol::Error QueryProtocol::select(Channel &channel, std::string_view bo
     else
     {
         int code = channel.query.selectRow(position, [&](const auto &typed, auto &row) {
-            return render(typed, row, projection, channel.config & 32);
+            return QueryText::render(typed, row, projection, channel.config & 32);
         });
         if (code != SQLITE_OK)
             return code == SQLITE_TOOBIG ? Error::Limit : Error::Storage;
         channel.projection = std::move(projection);
         channel.publish = Channel::Publication::Ordinary;
     }
+    return Error::None;
+}
+
+QueryProtocol::Error QueryProtocol::inspect(Channel &channel, std::string_view body)
+{
+    if (!channel.prefix.empty())
+        return Error::Busy;
+    if (body.size() < 7)
+        return Error::Request;
+    uint8_t category = body[0], property = body[1], flags = body[6];
+    u16le_t position{}, delivered{};
+    std::memcpy(&position, body.data()+2, 2);
+    std::memcpy(&delivered, body.data()+4, 2);
+    auto result = channel.query.result();
+    bool eof = flags & 2, boundary = flags & 128;
+    bool advanced = boundary && !eof && (channel.config & 1);
+    auto published = channel.query.position();
+    if ((flags & ~0xc2) || (boundary && !(flags & 64)) ||
+        position != published + advanced || position > (result ? result->count : 0) ||
+        (eof && (!result || position != result->count)) ||
+        (!position && (delivered || boundary || eof != (result != nullptr))) ||
+        (position && eof && !boundary) ||
+        (boundary && delivered != channel.row.size()) ||
+        (!boundary && position && delivered >= channel.row.size()))
+        return Error::Position;
+
+    auto suffix = body.substr(7);
+    if (channel.request.operation == Operation::Config)
+    {
+        if (!suffix.empty() || (category == 1 && property))
+            return Error::Request;
+        if (category == 2)
+        {
+            if (property & ~35)
+                return Error::Unsupported;
+            uint8_t config = property | 2;
+            if (config != channel.config && position && !eof)
+            {
+                int code = channel.query.selectRow(position, [&](const auto &typed, auto &row) {
+                    return QueryText::render(typed, row, channel.projection, config & 32);
+                });
+                if (code != SQLITE_OK)
+                    return code == SQLITE_TOOBIG ? Error::Limit : Error::Storage;
+                channel.publish = Channel::Publication::Ordinary;
+            }
+            channel.config = config;
+            return Error::None;
+        }
+        if (category != 1)
+            return Error::Unsupported;
+        category = 6;
+        property = 7;
+    }
+
+    QueryText::Cursor cursor{position, delivered, flags, channel.config, channel.sqlState, channel.database};
+    using Issue = QueryText::Error;
+    ByteBuffer response;
+    switch (QueryText::inspect(result, channel.projection, cursor, category, property, suffix, response))
+    {
+    case Issue::Request: return Error::Request;
+    case Issue::Position: return Error::Position;
+    case Issue::Unsupported: return Error::Unsupported;
+    case Issue::Limit: return Error::Limit;
+    case Issue::Storage: return Error::Storage;
+    case Issue::None: break;
+    }
+    channel.candidate = std::move(response);
+    channel.publish = Channel::Publication::Temporary;
     return Error::None;
 }

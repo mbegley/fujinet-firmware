@@ -12,7 +12,7 @@ public:
     using Frame = std::array<uint8_t, 256>;
     using Token = std::array<uint8_t, 8>;
     enum class Operation : uint8_t { Start = 1, Open, Close, Execute, Position = 7, Append = 8, Abandon,
-                                     Field = 65, Name, Fields, List };
+                                     Field = 65, Name, Fields, List, Meta, Config };
     struct Header
     {
         uint8_t major = 2, minor = 0, slot = 0;
@@ -59,7 +59,8 @@ private:
         ReadQuery query;
         std::string database, prefix;
         Status completed{};
-        uint8_t config = 2;
+        uint8_t config = 2, sqlState = 0;
+        int sqlCode = 0;
 
         QueryProjection projection;
         Operation upload{};
@@ -79,6 +80,7 @@ private:
         void clear();
     };
     uint16_t _cleanMinutes, _uploadMinutes;
+    Error inspect(Channel &channel, std::string_view body);
     Error select(Channel &channel, std::string_view body);
     Error perform(Channel &channel, size_t budget);
     Error open(Channel &channel, std::string_view name);
