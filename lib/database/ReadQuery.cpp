@@ -386,6 +386,36 @@ int ReadQuery::run(const std::string &sql, size_t budget, const Renderer &render
     return SQLITE_OK;
 }
 
+int ReadQuery::publishNames(const std::vector<std::string> &names, size_t budget, Renderer render)
+{
+    auto result = std::make_unique<ResultSnapshot>();
+    result->columns = 1;
+    result->metadata.resize(1);
+    result->metadata[0].label = "name";
+    result->metadata[0].declared = "TEXT";
+    result->metadataBytes = sizeof(ResultSnapshot::Column)+8;
+    if (result->metadataBytes > budget)
+        return SQLITE_TOOBIG;
+    ByteBuffer first;
+    for (const auto &name : names)
+    {
+        ByteBuffer row{'T', static_cast<uint8_t>(name.size()), 0};
+        row.insert(row.end(), name.begin(), name.end());
+        if (result->metadataBytes + result->used + row.size() + sizeof(long) + 2 > budget)
+            return SQLITE_TOOBIG;
+        if (!result->count && render(row, first) != SQLITE_OK)
+            return SQLITE_TOOBIG;
+        if (result->append(row).is_error())
+            return SQLITE_IOERR;
+    }
+    if (result->flush().is_error())
+        return SQLITE_IOERR;
+    _position = result->count ? 1 : 0;
+    _row.swap(first);
+    _result.swap(result);
+    return SQLITE_OK;
+}
+
 int ReadQuery::selectRow(uint32_t position, Renderer render)
 {
     if (!_result || !position || position > _result->count)

@@ -400,7 +400,7 @@ TEST_CASE("Query protocol fences generations and preserves the last published ro
     REQUIRE(protocol.read('H', 0, response, length).is_success());
     CHECK(length == 32);
     CHECK(response[12] == 255);
-    CHECK(response[13] == 31);
+    CHECK(response[13] == 255);
     CHECK(response[20] == 8);
     QueryProtocol::Header header;
     header.operation = Operation::Start;
@@ -775,6 +775,7 @@ TEST_CASE("Confirmed SQL survives lost responses without re-executing mutations"
         fs::path dir;
         ~Cleanup() { std::error_code error; fs::remove_all(dir, error); }
     } cleanup{dir};
+    fs::permissions(dir, fs::perms::owner_all);
     fixture.path = (fs::canonical(dir)/"books-demo.db").string();
     fixture.create("CREATE TABLE t(id INTEGER PRIMARY KEY,v INTEGER UNIQUE);INSERT INTO t VALUES(1,5);"
                    "CREATE TABLE child(id REFERENCES t(id));CREATE TABLE log(n);"
@@ -790,7 +791,7 @@ TEST_CASE("Confirmed SQL survives lost responses without re-executing mutations"
         sqlite3_close(db);
         return n;
     };
-    QueryProtocol protocol(fixture.path.c_str(), nullptr, fixture.path.c_str(), ReadQuery::Access::Disposable);
+    QueryProtocol protocol(fixture.path.c_str(), dir.string().c_str(), fixture.path.c_str(), ReadQuery::Access::Disposable);
     QueryProtocol::Frame reply{};
     QueryProtocol::Token token{};
     size_t length{};
@@ -821,6 +822,7 @@ TEST_CASE("Confirmed SQL survives lost responses without re-executing mutations"
         REQUIRE(protocol.read('U', 8, reply, length).is_success());
         std::copy_n(reply.begin()+4, 8, token.begin());
         std::fill_n(gen, 8, 0);
+        std::fill_n(seq, 8, 0);
         return bytes;
     };
     auto run = [&](ByteBuffer bytes, unsigned error = 0) {
@@ -859,6 +861,62 @@ TEST_CASE("Confirmed SQL survives lost responses without re-executing mutations"
         confirm(bytes);
         return bytes;
     };
+    protocol.configure({true, true, true});
+    {
+        start();
+        open(0, Op::OpenConfirmed, std::string_view("\x80\0@CaTalog", 10));
+        const auto file = dir/"fuji-mail.db";
+        auto create = packet(0, Op::Execute, "CREATE DATABASE Mail");
+        run(create);
+        REQUIRE(fs::exists(file));
+        auto blocked = packet(0, Op::Execute, "DROP DATABASE mail CONFIRM mail");
+        CHECK(protocol.receive(blocked).is_error());
+        --seq[0];
+        confirm(create);
+        sql("CREATE DATABASE mail", 9);
+        sql("DROP DATABASE mail CONFIRM other", 15);
+        sql("LIST DATABASES");
+        CHECK(reply[40] == 3);
+        open(1, Op::OpenConfirmed, std::string_view("\x80\0MAIL", 6));
+        open(2, Op::OpenConfirmed, std::string_view("\x80\0mail", 6));
+        sql("BEGIN", 0, 1);
+        sql("DROP DATABASE mail CONFIRM mail", 7);
+        run(packet(2, Op::Close, ""));
+        sql("DROP DATABASE mail CONFIRM mail", 7);
+        REQUIRE(fs::exists(file));
+        run(packet(1, Op::Close, ""));
+        auto drop = sql("DROP DATABASE mail CONFIRM MAIL");
+        CHECK_FALSE(fs::exists(file));
+        CHECK(reply[40] == 3);
+        sql("LIST DATABASES");
+        CHECK(reply[40] == 2);
+        CHECK(protocol.receive(drop).is_error());
+        start();
+        CHECK(protocol.receive(create).is_error());
+        open(0, Op::OpenConfirmed, std::string_view("\x80\0@catalog", 10));
+        sql("CREATE DATABASE mail");
+        ++gen[1];
+        run(packet(1, Op::OpenConfirmed, std::string_view("\0\0mail", 6)), 3);
+        CHECK_FALSE(protocol.owns("mail"));
+        open(1, Op::OpenConfirmed, std::string_view("\x80\0mail", 6));
+        sql("SELECT 1", 0, 1);
+        auto begin = packet(1, Op::Execute, "BEGIN");
+        run(begin);
+        sql("DROP DATABASE mail CONFIRM mail", 7);
+        protocol.expire();
+        protocol.clearExpired();
+        CHECK_FALSE(protocol.owns("mail"));
+        CHECK(protocol.acknowledge(begin).is_error());
+        sql("DROP DATABASE mail CONFIRM mail");
+        sql("CREATE DATABASE mail");
+        open(2, Op::OpenConfirmed, std::string_view("\x80\0mail", 6));
+        CHECK(protocol.owns("mail"));
+        start();
+        CHECK_FALSE(protocol.owns("mail"));
+        open(0, Op::OpenConfirmed, std::string_view("\x80\0@catalog", 10));
+        sql("DROP DATABASE mail CONFIRM mail");
+        CHECK_FALSE(fs::exists(file));
+    }
     // Negotiated diagnostics survive rejected requests and inspections.
     {
         start();
@@ -1172,4 +1230,95 @@ TEST_CASE("Diagnostic scalars and detail CSV use separate escaping")
     execution.micros = 1999;
     REQUIRE(QueryText::diagnostics(4, 5, "", execution, 1, {}, bytes) == QueryText::Error::None);
     CHECK(bytes == ByteBuffer{49, 155});
+}
+
+TEST_CASE("Managed file identity, sidecars, alias reservations and catalog limit")
+{
+    namespace fs = std::filesystem;
+    using Change = DatabaseCatalog::Change;
+    Fixture fixture;
+    auto dir = fs::canonical(fs::temp_directory_path())/fixture.path;
+    REQUIRE(fs::create_directory(dir));
+    struct Cleanup
+    {
+        fs::path dir;
+        ~Cleanup() { std::error_code ec; fs::remove_all(dir, ec); }
+    } cleanup{dir};
+    DatabaseCatalog catalog(dir.string().c_str());
+    fs::permissions(dir, fs::perms::all);
+    CHECK(catalog.create("a") == Change::Rejected);
+    fs::permissions(dir, fs::perms::owner_all);
+    fs::create_directory_symlink(dir, dir/"alias");
+    DatabaseCatalog link((dir/"alias").string().c_str());
+    CHECK_FALSE(link.privateRoot());
+    for (auto name : {"books","archive","demo","../bad","@system","A","", "abcdefghij1234567"})
+        CHECK(catalog.create(name) == Change::Rejected);
+    auto file = dir/"fuji-a.db";
+    auto other = dir/"Fuji-A.DB";
+    fixture.path = other.string();
+    fixture.create("CREATE TABLE foreign_table(id)");
+    CHECK(catalog.create("a") == Change::Rejected);
+    fs::rename(other,file);
+    CHECK(catalog.lookup("a").empty());
+    CHECK(catalog.remove("a") == Change::Rejected);
+    REQUIRE(fs::remove(file));
+    fs::create_symlink(other, file);
+    CHECK(catalog.create("a") == Change::Rejected);
+    CHECK(catalog.remove("a") == Change::Rejected);
+    REQUIRE(fs::remove(file));
+    auto journal = dir/"fuji-a.db-journal";
+    fs::create_symlink(other, journal);
+    CHECK(catalog.create("a") == Change::Rejected);
+    REQUIRE(fs::remove(journal));
+    REQUIRE(catalog.create("a") == Change::Complete);
+    fs::create_hard_link(file, dir/"hard");
+    CHECK(catalog.lookup("a").empty());
+    CHECK(catalog.remove("a") == Change::Rejected);
+    fs::remove(dir/"hard");
+    fs::copy_file(file, other);
+    CHECK(catalog.lookup("a").empty());
+    CHECK(catalog.remove("a") == Change::Rejected);
+    fs::remove(other);
+    fs::copy_file(file,journal);
+    CHECK(catalog.remove("a") == Change::Rejected);
+    fs::remove(journal);
+    for (unsigned i = 1; i < 16; ++i)
+        REQUIRE(catalog.create("a"+std::to_string(i)) == Change::Complete);
+    CHECK(catalog.create("over") == Change::Limit);
+    CHECK_FALSE(fs::exists(dir/"fuji-over.db"));
+    catalog.protect(file.string());
+    CHECK(catalog.remove("a") == Change::Rejected);
+    CHECK(catalog.lookup("a").empty());
+    CHECK(fs::exists(file));
+}
+
+TEST_CASE("Discovery distinguishes supported features, permissions, limits and unknowns")
+{
+    using Error = QueryText::Error;
+    ByteBuffer out;
+    QueryText::Resources data{3, 12345, 555, 3932100000ULL, false, "1.8.0"};
+    auto check = [&](unsigned category, unsigned property, std::string selector, std::string value) {
+        REQUIRE(QueryText::discover(category, property, selector, data, out) == Error::None);
+        value += '\x9b';
+        CHECK(std::string(out.begin(), out.end()) == value);
+    };
+    for (unsigned id = 0; id < 50; ++id)
+    {
+        bool supported = id <= 12 || (id >= 14 && id <= 18) || (id >= 20 && id <= 23) ||
+                         id == 44 || id == 45 || id == 47;
+        check(8,1,"f="+std::to_string(id),supported ? "1" : "0");
+    }
+    check(8,6,"s=24,n=2","2\x9b" "0\x9b" "45\x9b" "47");
+    check(8,4,"","1.0.0");
+    check(8,5,"","1.8.0");
+    check(7,6,"","3");
+    check(7,9,"","\\N");
+    check(7,12,"","555");
+    check(7,19,"","12345");
+    check(7,22,"","128");
+    check(7,23,"","3932100000");
+    for (auto key : {"f=1,f=2","f=-1","s=1","f=1,",""})
+        CHECK(QueryText::discover(8,1,key,data,out) == Error::Request);
+    CHECK(QueryText::discover(7,13,"",data,out) == Error::Unsupported);
+    CHECK(QueryText::discover(7,17,"",data,out) == Error::Unsupported);
 }

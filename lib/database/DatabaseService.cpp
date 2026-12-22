@@ -272,17 +272,51 @@ success_is_true DatabaseService::page(uint16_t number, std::array<uint8_t, 256> 
     return _console->page(number, data);
 }
 
+namespace
+{
+bool enabled(const char *key)
+{
+    auto value = std::getenv(key);
+    return value && std::string_view(value) == "1";
+}
+
+QueryProtocol::Permissions permissions()
+{
+    bool admin = enabled("FUJINET_QUERY_CATALOG");
+    bool write = enabled("FUJINET_QUERY_MANAGED_WRITES");
+    return {admin || write || enabled("FUJINET_QUERY_MANAGED"), admin, write};
+}
+}
+
+bool DatabaseService::queryEnabled(const char *path)
+{
+    return (path && *path) || enabled("FUJINET_QUERY_ERRORS") || permissions().managed;
+}
+
 void DatabaseService::configureQuery(const char *path, const char *root)
 {
     std::lock_guard lock(_mutex);
-    const char *errors = std::getenv("FUJINET_QUERY_ERRORS");
-    if (!_query && ((path && *path) || (errors && std::string_view(errors) == "1")))
+    if (!_query && queryEnabled(path))
     {
         const char *writes = std::getenv("FUJINET_QUERY_WRITES");
         auto access = writes && std::string_view(writes) == "disposable"
             ? ReadQuery::Access::Disposable : ReadQuery::Access::ReadOnly;
         _query = std::make_unique<QueryProtocol>(path ? path : "", root,
             path && *path ? std::getenv("FUJINET_QUERY_ARCHIVE_DB") : nullptr, access);
+        _query->configure(permissions());
+        _query->catalog().protect(_path);
+        auto archive = std::getenv("FUJINET_QUERY_ARCHIVE_DB");
+        if (archive && (!path || !*path))
+            _query->catalog().protect(archive);
+        if (_console)
+        {
+            // Both callbacks run on the sole database worker, including the subsequent unlink.
+            _console->catalog().protect(_path);
+            if (archive)
+                _console->catalog().protect(archive);
+            _console->catalog().peerOwns = [this](auto name) { return _query->owns(name); };
+            _query->catalog().peerOwns = [this](auto name) { return _console->owns(name); };
+        }
     }
 }
 

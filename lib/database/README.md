@@ -18,7 +18,7 @@ persists in the build cache. ESP-IDF excludes these services.
 ## Notes
 
 Keep all database and temporary files outside web and SD export directories. Start
-with either or both of these environment variables set to existing files.
+with one or both of these variables set to existing files, or use the query-only options below.
 
 - `FUJINET_DEMO_DB` enables the fixed read-only query of message from test where id = 1.
 - `FUJINET_CONSOLE_DB` enables the interactive console. The default is read-only.
@@ -54,13 +54,31 @@ A managed name collision blocks that alias at OPEN. Connections default to read-
 including when the console enables writes. Only configure files suitable for disclosure
 to all clients on a trusted private bus.
 
-Direct SQL writes require a separate `FUJINET_QUERY_WRITES=disposable` opt-in
+Writes to the books alias require a separate `FUJINET_QUERY_WRITES=disposable` opt-in
 and a confirmed OPEN (10, capability $0200) without the read-only flag. Only
 the books alias can write, using an existing canonical absolute books-demo.db
 regular file with one hard link. Use a private owner-controlled directory.
 Ordinary OPEN (2) and archive always stay read-only. CONFIG cannot elevate
 access. The connection enforces foreign keys, defensive mode and a 2048-page
 main database limit. Allow separate space for journals and temporary files.
+
+On a private POSIX catalog root, set `FUJINET_QUERY_MANAGED=1` to allow
+managed reads and listing. `FUJINET_QUERY_CATALOG=1` grants create and drop.
+`FUJINET_QUERY_MANAGED_WRITES=1` grants restricted SQL writes on existing managed
+files. Each grant includes managed reads and uses `FUJINET_CONSOLE_ROOT` even
+without a configured console. Neither grants the other or changes alias access.
+Use a dedicated canonical absolute directory owned by the process user, mode
+0700, outside exported trees. The service never creates the directory. The names
+books, archive and demo are reserved. A selected database or retained console
+object prevents deletion on either interface. Do not modify catalog files from
+another process. `FUJINET_QUERY_ERRORS=1` enables discovery and failed-open
+diagnostics without any database. All these settings default to off.
+
+Capabilities $2000, $4000 and $8000 expose managed names, catalog commands and
+resource/feature metadata. New clients set the wire-only bit $80 in the first
+byte of a confirmed OPEN followed by NUL and the name. This bit grants no
+permission. The catalog accepts LIST DATABASES, CREATE DATABASE name and
+DROP DATABASE name CONFIRM name. Read-only system discovery uses META 7 and 8.
 
 Writable hosts must confirm each terminal EXECUTE using K before sending
 another operation on that slot. Retry only identical bytes under the original

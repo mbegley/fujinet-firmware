@@ -32,6 +32,14 @@ struct Diagnostic
     int extended = 0;
     bool truncated = false;
 };
+struct Resources
+{
+    size_t active, used, snapshot;
+    uint64_t idle;
+    bool system;
+    std::string_view handler;
+};
+Error discover(uint8_t category, uint8_t property, std::string_view suffix, Resources resources, ByteBuffer &out);
 Diagnostic local(uint8_t native);
 Diagnostic failure(const ReadQuery::Execution &execution);
 Error diagnostics(uint8_t category, uint8_t property, std::string_view suffix,

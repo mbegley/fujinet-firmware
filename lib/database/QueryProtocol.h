@@ -1,6 +1,7 @@
 #pragma once
 
 #include "QueryText.h"
+#include "DatabaseCatalog.h"
 #include <array>
 #include <span>
 
@@ -26,6 +27,13 @@ public:
 
     explicit QueryProtocol(const char *path, const char *root, const char *archive = nullptr,
                            ReadQuery::Access access = ReadQuery::Access::ReadOnly);
+    struct Permissions
+    {
+        bool managed = false, administer = false, writable = false;
+    };
+    void configure(Permissions permissions) { _permissions = permissions; }
+    DatabaseCatalog &catalog() { return _catalog; }
+    bool owns(std::string_view name) const;
     success_is_true receive(Bytes data);
     success_is_true read(char command, uint16_t aux, Frame &frame, size_t &size);
     success_is_true acknowledge(Bytes data);
@@ -39,7 +47,7 @@ public:
 
 private:
     enum class Error : uint8_t { None, Request, SQL, Missing, Limit, Cancelled, Storage,
-                                 Busy, Dirty, Conflict, Permission, Position, Unsupported, Stale, Full };
+                                 Busy, Dirty, Conflict, Permission, Position, Unsupported, Stale, Full, CatalogSyntax, Spool };
     struct Status
     {
         Header header;
@@ -63,6 +71,7 @@ private:
         uint8_t config = 2, sqlState = 0, sqlOutcome = 0;
         int sqlCode = 0;
         bool confirmedClient = false, diagnostics = false, errorsOnly = false;
+        bool discovery = false;
         QueryText::Diagnostic issue{};
         Header execution{};
 
@@ -90,6 +99,10 @@ private:
     Error select(Channel &channel, std::string_view body);
     Error perform(Channel &channel, size_t budget);
     Error open(Channel &channel, std::string_view name);
+    Error catalogCommand(Channel &channel, size_t budget);
+    DatabaseCatalog _catalog;
+    Permissions _permissions;
+    std::string _handler;
     ReadQuery::Access _access;
     std::string _path, _root, _archive;
     Token _challenge{}, _session{}, _next{};

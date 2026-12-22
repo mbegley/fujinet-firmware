@@ -37,6 +37,7 @@ public:
     DatabaseService(const char *path, std::unique_ptr<ConsoleSession> console,
                     std::chrono::milliseconds idle = std::chrono::seconds(30));
     ~DatabaseService();
+    static bool queryEnabled(const char *path);
     void configureQuery(const char *path, const char *root);
     success_is_true queryWrite(char command, QueryProtocol::Bytes data);
     success_is_true queryRead(char command, uint16_t aux, QueryProtocol::Frame &data, size_t &size);

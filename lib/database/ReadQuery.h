@@ -29,6 +29,7 @@ public:
     void close();
     int execute(const std::string &sql, size_t budget, Renderer render);
     const ResultSnapshot *result() const { return _result.get(); }
+    int publishNames(const std::vector<std::string> &names, size_t budget, Renderer render);
     int selectRow(uint32_t position, Renderer render);
     uint32_t position() const { return _position; }
     ByteBuffer takeRow() { return std::move(_row); }

@@ -109,11 +109,11 @@ namespace
 {
 struct Selectors
 {
-    unsigned row = 0, column = 0, start = 1, count = 16;
+    unsigned row = 0, column = 0, start = 1, count = 16, feature = 0;
     Error parse(std::string_view text, std::string_view allowed)
     {
-        std::string_view keys = "rcsn";
-        unsigned *values[] = {&row, &column, &start, &count};
+        std::string_view keys = "rcsnf";
+        unsigned *values[] = {&row, &column, &start, &count, &feature};
         while (!text.empty())
         {
             auto index = keys.find(text.front());
@@ -125,7 +125,7 @@ struct Selectors
             auto number = std::from_chars(text.data()+2, end, value);
             if (number.ec != std::errc{} || (index == 3 && (value == 0 || value > 32)))
                 return Error::Request;
-            if (!value)
+            if (!value && index != 4)
                 return Error::Position;
             *values[index] = value;
             values[index] = nullptr;
@@ -365,6 +365,68 @@ Error inspect(const ResultSnapshot *result, const QueryProjection &projection, C
     case 17: return number(delivered-field.start);
     default: return Error::Unsupported;
     }
+}
+
+Error discover(uint8_t category, uint8_t property, std::string_view suffix, Resources r, ByteBuffer &out)
+{
+    auto number = [&](uint64_t value) { return scalar(out, std::to_string(value)); };
+    auto unknown = [&]() { return scalar(out, "\\N"); };
+    if (category == 7)
+    {
+        if (!suffix.empty())
+            return Error::Request;
+        switch (property)
+        {
+        case 1: return number(4096);
+        case 2: return number(16);
+        case 3: return number(4096);
+        case 4: return number(ResultSnapshot::maxRow);
+        case 5: case 20: return number(8);
+        case 6: return number(r.active);
+        case 7: case 8: case 9: case 10: case 11: return unknown();
+        case 12: return r.system ? unknown() : number(r.snapshot);
+        case 14: return r.system ? unknown() : scalar(out, "FILE");
+        case 15: case 16: return number(4096);
+        case 18: return number(2 * 1024 * 1024);
+        case 19: return number(r.used);
+        case 21: return number(1);
+        case 22: return number(ReadQuery::Execution{}.message.size());
+        case 23: return number(r.idle);
+        default: return Error::Unsupported;
+        }
+    }
+    constexpr unsigned features[] = {0,1,2,3,4,5,6,7,8,9,10,11,12,14,15,16,17,18,20,21,22,23,44,45,47};
+    Selectors args;
+    auto error = args.parse(suffix, property == 1 ? "f" : property == 6 ? "sn" : "");
+    if (error != Error::None)
+        return error;
+    switch (property)
+    {
+    case 1:
+        if (suffix.empty())
+            return Error::Request;
+        return number(std::ranges::find(features, args.feature) != std::end(features));
+    case 2: return number(2);
+    case 3: return number(0);
+    case 4: return scalar(out, "1.0.0");
+    case 5: return r.handler.empty() ? unknown() : scalar(out, r.handler);
+    case 6: break;
+    default: return Error::Unsupported;
+    }
+    if (args.start > std::size(features))
+        return Error::Position;
+    unsigned count = std::min<unsigned>(args.count, std::size(features)+1-args.start);
+    std::string page;
+    auto item = [&](unsigned n) {
+        page += std::to_string(n);
+        page += '\x9b';
+    };
+    item(count);
+    item(args.start+count <= std::size(features) ? args.start+count : 0);
+    for (unsigned i = 0; i < count; ++i)
+        item(features[args.start-1+i]);
+    out.assign(page.begin(), page.end());
+    return Error::None;
 }
 
 Diagnostic local(uint8_t status)

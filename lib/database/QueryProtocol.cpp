@@ -42,9 +42,11 @@ std::string normalize(std::string_view value)
 QueryProtocol::QueryProtocol(const char *path, const char *root, const char *archive, ReadQuery::Access access)
     : _cleanMinutes(idleSetting("FUJINET_QUERY_IDLE_MINUTES", 60)),
       _uploadMinutes(std::min(_cleanMinutes, idleSetting("FUJINET_QUERY_UPLOAD_MINUTES", 5))),
-      _access(access), _path(path), _root(root ? root : ""), _archive(archive ? archive : ""),
+      _catalog(root), _access(access), _path(path), _root(root ? root : ""), _archive(archive ? archive : ""),
       _challenge(freshToken())
 {
+    _catalog.protect(_path);
+    _catalog.protect(_archive);
 }
 
 void QueryProtocol::Channel::touch()
@@ -91,7 +93,7 @@ void QueryProtocol::Channel::clear()
     query.close();
     config = 2;
     sqlState = sqlOutcome = 0;
-    confirmedClient = diagnostics = errorsOnly = false;
+    confirmedClient = diagnostics = errorsOnly = discovery = false;
     issue = {};
     sqlCode = 0;
     execution = {};
@@ -191,7 +193,7 @@ success_is_true QueryProtocol::read(char command, uint16_t aux, Frame &frame, si
         frame[2] = 2;
         std::copy(_challenge.begin(), _challenge.end(), frame.begin()+4);
         frame[12] = 255;
-        frame[13] = 31;
+        frame[13] = 255;
         frame[20] = control;
         u16le_t maximum{};
         maximum = frame.size();
@@ -255,15 +257,40 @@ QueryProtocol::Error QueryProtocol::open(Channel &channel, std::string_view name
         channel.config = 2;
         return Error::None;
     }
-    if (_path.empty() || !DatabaseCatalog::valid(canonical))
+    if (channel.discovery && (canonical == "@system" || canonical == "@catalog"))
+    {
+        bool system = canonical == "@system";
+        if (channel.config & ~(system ? 2 : 35))
+            return Error::Unsupported;
+        if (!system && (!_permissions.managed || !_catalog.privateRoot()))
+            return Error::Permission;
+        if (system || !_permissions.administer)
+            channel.config |= 2;
+        channel.database = canonical;
+        return Error::None;
+    }
+    if (!DatabaseCatalog::valid(canonical))
         return Error::Missing;
     const std::string *path = nullptr;
-    if (canonical == "books")
+    if (canonical == "books" && !_path.empty())
         path = &_path;
     if (canonical == "archive" && !_archive.empty() && std::filesystem::path(_archive).is_absolute())
         path = &_archive;
     if (!path)
-        return Error::Missing;
+    {
+        if (!channel.discovery || !_permissions.managed || _catalog.reserved(canonical))
+            return Error::Missing;
+        auto file = _catalog.lookup(canonical);
+        if (file.empty())
+            return Error::Missing;
+        if (!_permissions.writable)
+            channel.config |= 2;
+        auto access = channel.config & 2 ? ReadQuery::Access::ReadOnly : ReadQuery::Access::Disposable;
+        if (channel.query.open(file.string(), access) != SQLITE_OK)
+            return Error::Missing;
+        channel.database = canonical;
+        return Error::None;
+    }
 
     // A console-managed file can be dropped independently. Never open it as an alias.
     if (!_root.empty())
@@ -315,13 +342,20 @@ QueryProtocol::Error QueryProtocol::perform(Channel &channel, size_t budget)
         channel.request.operation != Operation::List &&
         channel.request.offset)
         return Error::Request;
-    if (channel.errorsOnly && channel.request.operation != Operation::Meta &&
+    if ((channel.errorsOnly || channel.database == "@system") && channel.request.operation != Operation::Meta &&
         channel.request.operation != Operation::Abandon && channel.request.operation != Operation::Close)
         return Error::Unsupported;
     switch (channel.request.operation)
     {
     case Operation::Start:
         clear();
+        _handler.clear();
+        for (unsigned i : {2,4,6})
+        {
+            u16le_t part{};
+            std::memcpy(&part, body.data()+i, 2);
+            _handler += (i == 2 ? "" : ".") + std::to_string(static_cast<uint16_t>(part));
+        }
         _next = freshToken();
         channel.completed.echo = channel.request.session;
         channel.completed.header.session = freshToken();
@@ -330,9 +364,11 @@ QueryProtocol::Error QueryProtocol::perform(Channel &channel, size_t budget)
     case Operation::Open:
         channel.confirmedClient = channel.request.operation == Operation::OpenConfirmed;
         channel.diagnostics = channel.confirmedClient && body.size() > 1 && !body[1];
-        if (body.empty() || (body.front() & ~(channel.diagnostics ? 51 : 35)))
+        channel.discovery = channel.diagnostics && (body.front() & 128);
+        if (body.empty() || (static_cast<uint8_t>(body.front()) &
+            ~(channel.discovery ? 0xb3 : channel.diagnostics ? 0x33 : 0x23)))
             return Error::Unsupported;
-        channel.config = body.front();
+        channel.config = body.front() & 127;
         return open(channel, body.substr(channel.diagnostics ? 2 : 1));
     case Operation::Meta:
     case Operation::Config:
@@ -380,6 +416,20 @@ QueryProtocol::Error QueryProtocol::perform(Channel &channel, size_t budget)
     channel.prefix.append(body);
     if (channel.request.operation != Operation::Execute)
         return Error::None;
+    if (channel.database == "@catalog")
+    {
+        auto start = Clock::now();
+        auto error = catalogCommand(channel, budget);
+        channel.prefix.clear();
+        if (error == Error::None)
+        {
+            ReadQuery::Execution summary;
+            summary.hasResult = channel.publish == Channel::Publication::Ordinary;
+            summary.micros = std::chrono::duration_cast<std::chrono::microseconds>(Clock::now()-start).count();
+            channel.query.restoreExecution(summary);
+        }
+        return error;
+    }
     int code = channel.query.execute(channel.prefix, budget, [&](const auto &typed, auto &row) {
         return QueryText::render(typed, row, {}, channel.config & 32);
     });
@@ -426,12 +476,18 @@ void QueryProtocol::process(size_t legacyBytes)
     {
     case Error::None: break;
     case Error::Permission: issue = QueryText::local(135); break;
-    case Error::Missing: case Error::Conflict: issue = QueryText::local(170); break;
+    case Error::Missing: issue = QueryText::local(170); break;
+    case Error::Conflict: issue = {144, "CONFLICT", "Name exists or cannot be created."}; break;
+    case Error::CatalogSyntax: issue = {144, "CATALOG", "Check command and repeated DROP name."}; break;
+    case Error::Spool: issue = {144, "STORAGE", "Cannot store catalog result."}; break;
     case Error::Request: issue = QueryText::local(op >= Operation::Field ? 132 : 144); break;
     case Error::Position: issue = QueryText::local(171); break;
     case Error::Unsupported: issue = QueryText::local(146); break;
     case Error::Limit: issue = {144, "QUOTA", "Statement or result exceeds the service limit."}; break;
-    case Error::Busy: issue = {144, "BUSY", "Finish the pending operation first."}; break;
+    case Error::Busy:
+        issue = {144, "BUSY", channel.database == "@catalog" ? "Release all database users and results." :
+                 "Finish the pending operation first."};
+        break;
     case Error::SQL: issue = {144, "POLICY", "Check statement count, parameters and SQL restrictions."}; break;
     default: issue = QueryText::local(144); break;
     }
@@ -441,7 +497,7 @@ void QueryProtocol::process(size_t legacyBytes)
     {
         const auto &attempt = channel.query.execution();
         if (channel.diagnostics && error != Error::None && error != Error::Storage &&
-            (error == Error::Request || channel.errorsOnly || attempt.rejected || !attempt.code))
+            (error == Error::Request || channel.errorsOnly || channel.database.starts_with("@") || attempt.rejected || !attempt.code))
         {
             if (attempt.engine && completed.sqlite)
                 issue.extended = attempt.extended;
@@ -649,6 +705,8 @@ QueryProtocol::Error QueryProtocol::inspect(Channel &channel, std::string_view b
         return Error::Position;
 
     auto suffix = body.substr(7);
+    if (channel.database == "@system" && category != 7 && category != 8 && category != 6 && category != 5)
+        return Error::Unsupported;
     if (channel.errorsOnly && category != 9)
         return Error::Unsupported;
     if (channel.request.operation == Operation::Config)
@@ -657,6 +715,8 @@ QueryProtocol::Error QueryProtocol::inspect(Channel &channel, std::string_view b
             return Error::Request;
         if (category == 2)
         {
+            if (channel.database == "@catalog" && (property & 16))
+                return Error::Unsupported;
             if (property & ~(channel.diagnostics ? 51 : 35))
                 return Error::Unsupported;
             if ((property & 2) && !(channel.config & 2))
@@ -685,7 +745,19 @@ QueryProtocol::Error QueryProtocol::inspect(Channel &channel, std::string_view b
     using Issue = QueryText::Error;
     ByteBuffer response;
     Issue resultCode;
-    if (channel.diagnostics && (category == 4 || category == 5 || category == 9))
+    if (channel.discovery && (category == 7 || category == 8))
+    {
+        size_t used = 0, active = 0;
+        for (const auto &other : _channels)
+        {
+            used += other.query.bytes();
+            active += other.query.result() != nullptr;
+        }
+        uint64_t minutes = channel.query.transaction() ? _uploadMinutes : _cleanMinutes;
+        resultCode = QueryText::discover(category, property, suffix,
+            {active, used, result ? result->used : 0, minutes*60000, channel.database == "@system", _handler}, response);
+    }
+    else if (channel.diagnostics && (category == 4 || category == 5 || category == 9))
     {
         auto issue = channel.issue;
         if (category != 4)
@@ -735,4 +807,62 @@ QueryProtocol::Error QueryProtocol::inspect(Channel &channel, std::string_view b
     channel.candidate = std::move(response);
     channel.publish = Channel::Publication::Temporary;
     return Error::None;
+}
+
+bool QueryProtocol::owns(std::string_view name) const
+{
+    return std::ranges::any_of(_channels, [&](const auto &channel) { return channel.database == name; });
+}
+
+QueryProtocol::Error QueryProtocol::catalogCommand(Channel &channel, size_t budget)
+{
+    auto text = normalize(channel.prefix);
+    std::string_view rest(text);
+    auto word = [&]() {
+        while (rest.starts_with(' '))
+            rest.remove_prefix(1);
+        auto token = rest.substr(0, rest.find(' '));
+        rest.remove_prefix(token.size());
+        return token;
+    };
+    auto verb = word();
+    auto object = word();
+    if (verb == "list" && object == "databases" && word().empty())
+    {
+        std::vector<std::string> names;
+        if (_catalog.list(names).is_error())
+            return Error::Limit;
+        for (const char *alias : {"books", "archive"})
+        {
+            Channel probe;
+            if (open(probe, alias) == Error::None)
+                names.emplace_back(alias);
+        }
+        std::sort(names.begin(), names.end());
+        int code = channel.query.publishNames(names, budget, [&](const auto &row, auto &out) {
+            return QueryText::render(row, out, {}, channel.config & 32);
+        });
+        if (code != SQLITE_OK)
+            return code == SQLITE_TOOBIG ? Error::Limit : Error::Spool;
+        channel.projection.order.clear();
+        channel.publish = Channel::Publication::Ordinary;
+        return Error::None;
+    }
+    auto name = word();
+    bool drop = verb == "drop";
+    if (object != "database" || (!drop && verb != "create") || !DatabaseCatalog::valid(name) ||
+        (drop && (word() != "confirm" || word() != name)) || !word().empty())
+        return Error::CatalogSyntax;
+    if ((channel.config & 2) || !_permissions.administer || _catalog.reserved(name))
+        return Error::Permission;
+    if (drop && (owns(name) || (_catalog.peerOwns && _catalog.peerOwns(name))))
+        return Error::Busy;
+    auto change = drop ? _catalog.remove(name) : _catalog.create(name);
+    switch (change)
+    {
+    case DatabaseCatalog::Change::Complete: return Error::None;
+    case DatabaseCatalog::Change::Limit: return Error::Limit;
+    case DatabaseCatalog::Change::Rejected: return drop ? Error::Missing : Error::Conflict;
+    default: return Error::Storage;
+    }
 }

@@ -1,10 +1,42 @@
 #include "DatabaseCatalog.h"
 #include <algorithm>
-#include <array>
+#include <sys/stat.h>
+#ifndef _WIN32
+#include <unistd.h>
+#endif
 #include <cstdio>
 #include <sqlite3.h>
 
 namespace fs = std::filesystem;
+
+namespace
+{
+bool owned(const fs::path &file)
+{
+#ifdef _WIN32
+    return false;
+#else
+    struct stat info{};
+    return !stat(file.c_str(), &info) && info.st_uid == geteuid();
+#endif
+}
+
+bool safeSidecars(const fs::path &file, bool allowRegular)
+{
+    for (auto suffix : {"-journal", "-wal", "-shm"})
+    {
+        std::error_code ec;
+        fs::path sidecar(file.string()+suffix);
+        auto status = fs::symlink_status(sidecar, ec);
+        if (status.type() == fs::file_type::not_found)
+            continue;
+        if (!allowRegular || ec || !fs::is_regular_file(status) || !owned(sidecar) ||
+            fs::hard_link_count(sidecar, ec) != 1 || ec)
+            return false;
+    }
+    return true;
+}
+}
 
 DatabaseCatalog::DatabaseCatalog(const char *directory) : _root(directory ? directory : "")
 {
@@ -23,7 +55,7 @@ bool DatabaseCatalog::privateRoot() const
         return false;
     auto info = fs::symlink_status(_root, ec);
     auto shared = fs::perms::group_all | fs::perms::others_all;
-    return !ec && fs::is_directory(info) && (info.permissions() & shared) == fs::perms::none;
+    return !ec && owned(_root) && fs::is_directory(info) && (info.permissions() & shared) == fs::perms::none;
 }
 
 fs::path DatabaseCatalog::path(std::string_view name) const
@@ -31,29 +63,73 @@ fs::path DatabaseCatalog::path(std::string_view name) const
     return _root / ("fuji-" + std::string(name) + ".db");
 }
 
+bool DatabaseCatalog::reserved(std::string_view name) const
+{
+    if (name == "demo" || name == "books" || name == "archive")
+        return true;
+    for (const auto &alias : _aliases)
+    {
+        std::error_code ec;
+        auto absolute = fs::absolute(alias, ec);
+        if (ec)
+            return true;
+        auto target = fs::weakly_canonical(absolute, ec);
+        if (ec || target == path(name))
+            return true;
+    }
+    return false;
+}
+
+bool DatabaseCatalog::eligible(std::string_view name, bool creating) const
+{
+    if (!valid(name) || !privateRoot() || reserved(name))
+        return false;
+    auto file = path(name);
+    auto expected = file.filename().string();
+    std::error_code ec;
+    fs::directory_iterator it(_root, ec);
+    for (; !ec && it != fs::directory_iterator(); it.increment(ec))
+    {
+        auto actual = it->path().filename().string();
+        if (actual == expected && !creating)
+            continue;
+        for (auto &c : actual)
+            if (c >= 'A' && c <= 'Z')
+                c += 'a'-'A';
+        if (actual == expected)
+            return false;
+    }
+    return !ec && safeSidecars(file, !creating);
+}
+
 fs::path DatabaseCatalog::lookup(std::string_view name) const
 {
-    if (!valid(name) || name == "demo" || !privateRoot())
+    if (!eligible(name, false))
         return {};
     auto file = path(name);
     std::error_code ec;
-    if (!fs::is_regular_file(fs::symlink_status(file, ec)) || ec || fs::hard_link_count(file, ec) != 1 || ec)
+    if (!fs::is_regular_file(fs::symlink_status(file, ec)) || ec || !owned(file) ||
+        fs::hard_link_count(file, ec) != 1 || ec)
         return {};
 
-    // Check the SQLite application ID without opening foreign files as databases.
-    std::array<char, 72> header{};
-    FILE *stream = std::fopen(file.string().c_str(), "rb");
-    if (!stream)
-        return {};
-    size_t n = std::fread(header.data(), 1, header.size(), stream);
-    if (std::fclose(stream) || n != header.size() || std::memcmp(header.data(), "SQLite format 3", 16) ||
-        std::memcmp(header.data()+68, "FUJI", 4))
-        return {};
-    return file;
+    // Use SQLite's VFS so closing a probe cannot release another connection's POSIX locks.
+    sqlite3 *db = nullptr;
+    int rc = sqlite3_open_v2(file.string().c_str(), &db, SQLITE_OPEN_READONLY | SQLITE_OPEN_NOFOLLOW, nullptr);
+    sqlite3_stmt *stmt = nullptr;
+    if (rc == SQLITE_OK)
+        rc = sqlite3_prepare_v2(db, "PRAGMA application_id", -1, &stmt, nullptr);
+    if (rc == SQLITE_OK && sqlite3_step(stmt) == SQLITE_ROW && sqlite3_column_int(stmt, 0) == 0x46554a49)
+        rc = sqlite3_exec(db, "PRAGMA trusted_schema=OFF;SELECT 1 FROM sqlite_schema LIMIT 0", nullptr, nullptr, nullptr);
+    else
+        rc = SQLITE_ERROR;
+    sqlite3_finalize(stmt);
+    sqlite3_close_v2(db);
+    return rc == SQLITE_OK ? file : fs::path{};
 }
 
 success_is_true DatabaseCatalog::list(std::vector<std::string> &names) const
 {
+    const auto initial = names.size();
     if (!privateRoot())
         RETURN_ERROR_AS_FALSE();
     std::error_code ec;
@@ -66,7 +142,7 @@ success_is_true DatabaseCatalog::list(std::vector<std::string> &names) const
             auto name = filename.substr(5, filename.size()-8);
             if (!lookup(name).empty())
                 names.push_back(name);
-            if (names.size() > 17)
+            if (names.size()-initial > 16)
                 RETURN_ERROR_AS_FALSE();
         }
     }
@@ -74,16 +150,18 @@ success_is_true DatabaseCatalog::list(std::vector<std::string> &names) const
     RETURN_SUCCESS_IF(!ec);
 }
 
-success_is_true DatabaseCatalog::create(std::string_view name) const
+DatabaseCatalog::Change DatabaseCatalog::create(std::string_view name) const
 {
     std::vector<std::string> names;
-    if (!valid(name) || name == "demo" || list(names).is_error() || names.size() >= 16)
-        RETURN_ERROR_AS_FALSE();
+    if (!eligible(name, true))
+        return Change::Rejected;
+    if (list(names).is_error() || names.size() >= 16)
+        return Change::Limit;
     auto file = path(name);
     auto filename = file.string();
     FILE *stream = std::fopen(filename.c_str(), "wbx");
     if (!stream)
-        RETURN_ERROR_AS_FALSE();
+        return Change::Rejected;
     int rc = std::fclose(stream);
     sqlite3 *db = nullptr;
     if (!rc)
@@ -92,20 +170,20 @@ success_is_true DatabaseCatalog::create(std::string_view name) const
         rc = sqlite3_exec(db, "PRAGMA application_id=0x46554a49", nullptr, nullptr, nullptr);
     int closed = sqlite3_close_v2(db);
     if (rc == SQLITE_OK && closed == SQLITE_OK)
-        RETURN_SUCCESS_AS_TRUE();
+        return Change::Complete;
     std::error_code ec;
-    fs::remove(file, ec);
-    RETURN_ERROR_AS_FALSE();
+    if (!fs::remove(file, ec) || ec || !safeSidecars(file, false))
+        return Change::Uncertain;
+    return Change::Rejected;
 }
 
-success_is_true DatabaseCatalog::remove(std::string_view name) const
+DatabaseCatalog::Change DatabaseCatalog::remove(std::string_view name) const
 {
+    if (!valid(name) || (peerOwns && peerOwns(name)))
+        return Change::Rejected;
     auto file = lookup(name);
-    if (file.empty())
-        RETURN_ERROR_AS_FALSE();
+    if (file.empty() || !safeSidecars(file, false))
+        return Change::Rejected;
     std::error_code ec;
-    for (auto suffix : {"-journal", "-wal", "-shm"})
-        if (fs::exists(file.string() + suffix, ec) || ec)
-            RETURN_ERROR_AS_FALSE();
-    RETURN_SUCCESS_IF(fs::remove(file, ec) && !ec);
+    return fs::remove(file, ec) && !ec ? Change::Complete : Change::Uncertain;
 }

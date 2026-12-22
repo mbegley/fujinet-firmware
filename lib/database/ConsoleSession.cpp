@@ -51,6 +51,7 @@ int ConsoleSession::encode(sqlite3_stmt *stmt, int i, ByteBuffer &row)
 ConsoleSession::ConsoleSession(const char *path, Access access, const char *root, Clock::duration idle)
     : _path(path), _access(access), _catalog(access == Access::Disposable ? root : nullptr), _idle(idle)
 {
+    _catalog.protect(_path);
     renew();
 }
 
@@ -527,6 +528,13 @@ void ConsoleSession::materialize(sqlite3_stmt *stmt, std::string_view name, Byte
     *slot = std::move(result);
 }
 
+bool ConsoleSession::owns(std::string_view name) const
+{
+    return _database == name || std::ranges::any_of(_objects, [&](const auto &item) {
+        return item && item->database == name;
+    });
+}
+
 void ConsoleSession::manage(char op, std::string_view name)
 {
     if (op == 'H' && name.empty())
@@ -545,7 +553,7 @@ void ConsoleSession::manage(char op, std::string_view name)
         return fail(Error::Request, "Finish transaction first");
     if (op == 'C')
     {
-        if (_catalog.create(name).is_error())
+        if (_catalog.create(name) != DatabaseCatalog::Change::Complete)
             fail(Error::Storage, "Cannot create database");
         return;
     }
@@ -573,6 +581,6 @@ void ConsoleSession::manage(char op, std::string_view name)
     for (const auto &item : _objects)
         if (item && item->database == name)
             return fail(Error::Object, "Drop dependent results first");
-    if (_catalog.remove(name).is_error())
+    if (_catalog.remove(name) != DatabaseCatalog::Change::Complete)
         fail(Error::Storage, "Cannot drop database");
 }
