@@ -311,6 +311,8 @@ int ReadQuery::run(const std::string &sql, size_t budget, const Renderer &render
         }
         sqlite3_finalize(extra);
     }
+    if (code == SQLITE_OK && !_action && _result && !_result->edits.empty())
+        code = SQLITE_BUSY;
     if (code != SQLITE_OK || _action)
     {
         if (code == SQLITE_OK)
@@ -421,7 +423,7 @@ int ReadQuery::selectRow(uint32_t position, Renderer render)
     if (!_result || !position || position > _result->count)
         return SQLITE_RANGE;
     ByteBuffer typed, candidate;
-    if (_result->readRow(position, typed).is_error())
+    if (_result->effective(position, typed).is_error())
         return SQLITE_IOERR;
     int code = render(typed, candidate);
     if (code == SQLITE_OK)

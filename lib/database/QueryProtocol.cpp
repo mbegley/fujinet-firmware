@@ -91,6 +91,8 @@ void QueryProtocol::expire()
 void QueryProtocol::Channel::clear()
 {
     query.close();
+    edit.clear();
+    editing = poisoned = false;
     config = 2;
     sqlState = sqlOutcome = 0;
     confirmedClient = diagnostics = errorsOnly = discovery = false;
@@ -101,7 +103,7 @@ void QueryProtocol::Channel::clear()
     candidate.clear();
     upload = {};
     database.clear();
-    prefix.clear();
+    std::string{}.swap(prefix);
 }
 
 void QueryProtocol::clearExpired()
@@ -194,6 +196,7 @@ success_is_true QueryProtocol::read(char command, uint16_t aux, Frame &frame, si
         std::copy(_challenge.begin(), _challenge.end(), frame.begin()+4);
         frame[12] = 255;
         frame[13] = 255;
+        frame[14] = 31;
         frame[20] = control;
         u16le_t maximum{};
         maximum = frame.size();
@@ -338,6 +341,11 @@ QueryProtocol::Error QueryProtocol::open(Channel &channel, std::string_view name
 QueryProtocol::Error QueryProtocol::perform(Channel &channel, size_t budget)
 {
     std::string_view body(reinterpret_cast<const char *>(channel.last.data()+sizeof(Header)), channel.request.size);
+    auto op = channel.request.operation;
+    if (op == Operation::ValuePart || op == Operation::Value)
+        return editCommand(channel, body, budget);
+    if ((channel.edit.active() || channel.poisoned) && op != Operation::Abandon && op != Operation::Close)
+        return Error::Busy;
     if (channel.request.operation != Operation::Execute && channel.request.operation != Operation::Append &&
         channel.request.operation != Operation::List &&
         channel.request.offset)
@@ -365,11 +373,24 @@ QueryProtocol::Error QueryProtocol::perform(Channel &channel, size_t budget)
         channel.confirmedClient = channel.request.operation == Operation::OpenConfirmed;
         channel.diagnostics = channel.confirmedClient && body.size() > 1 && !body[1];
         channel.discovery = channel.diagnostics && (body.front() & 128);
+        channel.editing = channel.discovery && (body.front() & 64);
         if (body.empty() || (static_cast<uint8_t>(body.front()) &
-            ~(channel.discovery ? 0xb3 : channel.diagnostics ? 0x33 : 0x23)))
+            ~(channel.editing ? 0xf3 : channel.discovery ? 0xb3 : channel.diagnostics ? 0x33 : 0x23)))
             return Error::Unsupported;
-        channel.config = body.front() & 127;
+        channel.config = body.front() & 63;
         return open(channel, body.substr(channel.diagnostics ? 2 : 1));
+    case Operation::Guard:
+        if (!channel.editing || channel.database.starts_with("@"))
+            return Error::Unsupported;
+        if (!body.empty())
+            return Error::Request;
+        if (channel.dirty())
+            return Error::Dirty;
+        return channel.query.transaction() || !channel.prefix.empty() ? Error::Busy : Error::None;
+    case Operation::Edit:
+    case Operation::EditFields:
+    case Operation::Revert:
+        return editCommand(channel, body, budget);
     case Operation::Meta:
     case Operation::Config:
         return inspect(channel, body);
@@ -394,7 +415,9 @@ QueryProtocol::Error QueryProtocol::perform(Channel &channel, size_t budget)
     case Operation::Abandon:
         if (!body.empty())
             return Error::Request;
-        channel.prefix.clear();
+        std::string{}.swap(channel.prefix);
+        channel.edit.clear();
+        channel.poisoned = false;
         return Error::None;
     case Operation::Field:
     case Operation::Name:
@@ -440,6 +463,8 @@ QueryProtocol::Error QueryProtocol::perform(Channel &channel, size_t budget)
     }
     channel.prefix.clear();
     channel.completed.sqlite = code;
+    if (code == SQLITE_BUSY && channel.dirty() && !channel.query.execution().engine)
+        return Error::Dirty;
     if (channel.diagnostics && code == SQLITE_FULL)
         return Error::Full;
     if (code == SQLITE_TOOBIG)
@@ -459,7 +484,7 @@ void QueryProtocol::process(size_t legacyBytes)
     completed.header = channel.request;
     size_t used = 0;
     for (const auto &other : _channels)
-        used += other.query.bytes();
+        used += other.query.bytes()+other.editCharge();
     constexpr size_t pool = 2 * 1024 * 1024;
     constexpr size_t global = ResultSnapshot::quota + pool;
     channel.publish = {};
@@ -475,11 +500,16 @@ void QueryProtocol::process(size_t legacyBytes)
     switch (error)
     {
     case Error::None: break;
+    case Error::Dirty: issue = {144, "DIRTY", "Revert pending edits before replacing or closing."}; break;
+    case Error::InvalidValue: issue = {144, "VALUE", "Invalid edit value. Abandon the transfer."}; break;
     case Error::Permission: issue = QueryText::local(135); break;
     case Error::Missing: issue = QueryText::local(170); break;
-    case Error::Conflict: issue = {144, "CONFLICT", "Name exists or cannot be created."}; break;
+    case Error::Conflict:
+        issue = {144, "CONFLICT", op == Operation::Execute ? "Name exists or cannot be created." :
+                 "Select each column only once."};
+        break;
     case Error::CatalogSyntax: issue = {144, "CATALOG", "Check command and repeated DROP name."}; break;
-    case Error::Spool: issue = {144, "STORAGE", "Cannot store catalog result."}; break;
+    case Error::Spool: issue = {144, "STORAGE", "Cannot access result storage."}; break;
     case Error::Request: issue = QueryText::local(op >= Operation::Field ? 132 : 144); break;
     case Error::Position: issue = QueryText::local(171); break;
     case Error::Unsupported: issue = QueryText::local(146); break;
@@ -522,9 +552,12 @@ void QueryProtocol::process(size_t legacyBytes)
     header.offset = channel.prefix.size();
     header.size = 32;
     bool transaction = channel.query.transaction();
-    completed.idleMinutes = channel.prefix.empty() && !transaction ? _cleanMinutes : _uploadMinutes;
+    bool pendingInput = !channel.prefix.empty() || channel.edit.active() || channel.poisoned;
+    completed.idleMinutes = !pendingInput && !transaction ? _cleanMinutes : _uploadMinutes;
     completed.config = channel.config;
-    completed.flags = transaction ? 32 : channel.prefix.empty() ? 16 : 0;
+    completed.flags = transaction ? 32 : pendingInput || channel.dirty() ? 0 : 16;
+    if (channel.dirty())
+        completed.flags |= 8;
     if (channel.confirmedClient && channel.request.operation == Operation::Execute &&
         channel.publish == Channel::Publication::Ordinary)
         completed.available = 1;
@@ -659,7 +692,7 @@ QueryProtocol::Error QueryProtocol::select(Channel &channel, std::string_view bo
     if (temporary)
     {
         ByteBuffer typed;
-        if (result->readRow(position, typed).is_error())
+        if (result->effective(position, typed).is_error())
             return Error::Storage;
         channel.candidate.clear();
         if (QueryText::render(typed, channel.candidate, projection, true) != SQLITE_OK)
@@ -741,7 +774,7 @@ QueryProtocol::Error QueryProtocol::inspect(Channel &channel, std::string_view b
     }
 
     QueryText::Cursor cursor{position, delivered, flags, channel.config, channel.sqlState,
-                             channel.database, channel.query.transaction(), channel.sqlOutcome};
+                             channel.database, channel.query.transaction(), channel.sqlOutcome, channel.editing};
     using Issue = QueryText::Error;
     ByteBuffer response;
     Issue resultCode;
@@ -750,12 +783,12 @@ QueryProtocol::Error QueryProtocol::inspect(Channel &channel, std::string_view b
         size_t used = 0, active = 0;
         for (const auto &other : _channels)
         {
-            used += other.query.bytes();
+            used += other.query.bytes()+other.editCharge();
             active += other.query.result() != nullptr;
         }
         uint64_t minutes = channel.query.transaction() ? _uploadMinutes : _cleanMinutes;
         resultCode = QueryText::discover(category, property, suffix,
-            {active, used, result ? result->used : 0, minutes*60000, channel.database == "@system", _handler}, response);
+            {active, used, result ? result->used : 0, minutes*60000, channel.database == "@system", _handler, channel.editing, result ? result->editBytes : 0}, response);
     }
     else if (channel.diagnostics && (category == 4 || category == 5 || category == 9))
     {
@@ -865,4 +898,136 @@ QueryProtocol::Error QueryProtocol::catalogCommand(Channel &channel, size_t budg
     case DatabaseCatalog::Change::Rejected: return drop ? Error::Missing : Error::Conflict;
     default: return Error::Storage;
     }
+}
+
+size_t QueryProtocol::Channel::editCharge() const
+{
+    if (!dirty() && !edit.active())
+        return 0;
+    return ResultSnapshot::editLimit;
+}
+
+QueryProtocol::Error QueryProtocol::editCommand(Channel &channel, std::string_view body, size_t budget)
+{
+    auto op = channel.request.operation;
+    bool value = op == Operation::ValuePart || op == Operation::Value;
+    auto result = channel.query.result();
+    if (!channel.editing || channel.database.starts_with("@"))
+    {
+        if (channel.upload == Operation::List)
+            channel.prefix.clear();
+        return Error::Unsupported;
+    }
+    if (!result)
+    {
+        if (channel.upload == Operation::List)
+            channel.prefix.clear();
+        return Error::Position;
+    }
+    auto render = [&](const ByteBuffer &typed, ByteBuffer &row) {
+        ByteBuffer full;
+        if (QueryText::render(typed, full, {}, channel.config & 32) != SQLITE_OK)
+            return SQLITE_TOOBIG;
+        return QueryText::render(typed, row, channel.projection, channel.config & 32);
+    };
+    using State = QueryEdits::Result;
+    State state;
+    bool suppress = false;
+    if (value)
+    {
+        if (!channel.edit.active() || channel.poisoned)
+            return Error::Busy;
+        if (channel.prefix.size()+body.size() > QueryEdits::maxInput)
+        {
+            channel.poisoned = true;
+            return Error::Limit;
+        }
+        if (channel.request.offset != channel.prefix.size() ||
+            std::any_of(body.begin(), body.end(), [](unsigned char c){ return c < 32 || c > 126; }))
+        {
+            channel.poisoned = true;
+            return Error::InvalidValue;
+        }
+        if (channel.prefix.empty() && op == Operation::ValuePart)
+            channel.prefix.reserve(QueryEdits::maxInput);
+        channel.prefix.append(body);
+        if (op == Operation::ValuePart)
+            return Error::None;
+        state = channel.edit.value(channel.query, channel.prefix, render);
+        std::string{}.swap(channel.prefix);
+    }
+    else
+    {
+        if (body.size() != 6 || (!channel.prefix.empty() && channel.upload != Operation::List))
+            return Error::Request;
+        std::string list;
+        list.swap(channel.prefix);
+        u32le_t position{};
+        u16le_t action{};
+        std::memcpy(&position, body.data(), 4);
+        std::memcpy(&action, body.data()+4, 2);
+        bool all = op == Operation::Revert && action == 3;
+        suppress = all && !position;
+        if (!suppress && (!position || position != channel.query.position()))
+            return Error::Position;
+        QueryProjection targets;
+        if (op == Operation::Edit && action)
+        {
+            const auto &order = channel.projection.order;
+            if (!list.empty())
+                return Error::Request;
+            if (action > (order.empty() ? result->columns : order.size()))
+                return Error::Position;
+            targets.order.push_back(order.empty() ? action-1 : order[action-1]);
+        }
+        else if (op == Operation::Revert && (action == 2 || all))
+        {
+            if (!list.empty())
+                return Error::Request;
+        }
+        else
+        {
+            if (action != (op == Operation::Revert ? 1 : 0))
+                return Error::Request;
+            using Lookup = QueryProjection::Error;
+            switch (targets.resolve(*result, list, op == Operation::Edit))
+            {
+            case Lookup::Missing: return Error::Missing;
+            case Lookup::Duplicate: return Error::Conflict;
+            case Lookup::Ordinal: return Error::Position;
+            case Lookup::Syntax: return Error::Request;
+            case Lookup::None: break;
+            }
+            if (op == Operation::Revert && targets.order.size() != 1)
+                return Error::Request;
+        }
+        if (op == Operation::Revert)
+            state = channel.edit.revert(channel.query, action, targets.order.empty() ? 0 : targets.order.front(), render);
+        else
+        {
+            if (!channel.dirty() && budget < ResultSnapshot::editLimit)
+                return Error::Limit;
+            channel.edit.begin(position, std::move(targets));
+            state = State::Pending;
+        }
+    }
+    if (state == State::Pending)
+    {
+        channel.completed.available = 1 + channel.edit.remaining();
+        return Error::None;
+    }
+    channel.edit.clear();
+    if (state == State::Changed && suppress)
+        channel.query.takeRow();
+    else if (state == State::Changed)
+    {
+        channel.publish = Channel::Publication::Ordinary;
+        channel.completed.available = 1;
+    }
+    if (state == State::Changed || state == State::Unchanged)
+        return Error::None;
+    channel.poisoned = value;
+    if (state == State::Storage)
+        return Error::Spool;
+    return state == State::Limit ? Error::Limit : Error::InvalidValue;
 }

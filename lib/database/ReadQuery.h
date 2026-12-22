@@ -28,6 +28,8 @@ public:
     const Execution &execution() const { return _execution; }
     void close();
     int execute(const std::string &sql, size_t budget, Renderer render);
+    ResultSnapshot *result() { return _result.get(); }
+    void replaceRow(ByteBuffer row) { _row = std::move(row); }
     const ResultSnapshot *result() const { return _result.get(); }
     int publishNames(const std::vector<std::string> &names, size_t budget, Renderer render);
     int selectRow(uint32_t position, Renderer render);

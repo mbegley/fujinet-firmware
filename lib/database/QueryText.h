@@ -20,6 +20,7 @@ struct Cursor
     std::string_view database;
     bool transaction = false;
     uint8_t outcome = 0;
+    bool editing = false;
 };
 enum class Error { None, Request, Position, Unsupported, Limit, Storage };
 Error inspect(const ResultSnapshot *result, const QueryProjection &projection, Cursor cursor,
@@ -38,6 +39,8 @@ struct Resources
     uint64_t idle;
     bool system;
     std::string_view handler;
+    bool editing = false;
+    size_t editBytes = 0;
 };
 Error discover(uint8_t category, uint8_t property, std::string_view suffix, Resources resources, ByteBuffer &out);
 Diagnostic local(uint8_t native);

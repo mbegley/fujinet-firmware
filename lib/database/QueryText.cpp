@@ -181,23 +181,25 @@ Error inspect(const ResultSnapshot *result, const QueryProjection &projection, C
     switch (category)
     {
     case 1:
-        if (!property || (property > 4 && property != 11))
+        if (property == 7)
+            allowed = "sn";
+        if (!property || (property > (cursor.editing ? 8 : 4) && property != 11))
             return Error::Unsupported;
         break;
     case 2:
-        if (property == 2 || property == 3)
+        if (property == 2 || property == 3 || (cursor.editing && (property == 4 || property == 5)))
             allowed = "r";
         else if (property != 1 && property != 7)
             return Error::Unsupported;
         break;
     case 3:
-        if (!property || (property > 13 && property != 17))
+        if (!property || (property > (cursor.editing ? 15 : 13) && property != 17))
             return Error::Unsupported;
         if (property == 2)
             allowed = "sn";
         else if (property == 5 || property == 6 || property == 8)
             allowed = "c";
-        else if (property == 7 || (property >= 9 && property <= 11))
+        else if (property == 7 || property == 14 || property == 15 || (property >= 9 && property <= 11))
             allowed = "rc";
         break;
     case 4:
@@ -231,10 +233,34 @@ Error inspect(const ResultSnapshot *result, const QueryProjection &projection, C
         case 2: return number(cursor.state);
         case 3: return number(0);
         case 4: return number(cursor.transaction);
-        case 5: return number(!cursor.transaction);
+        case 5: return number(!cursor.transaction && (!result || result->edits.empty()));
         case 6: return number((cursor.config & 2) != 0);
         case 7: return number(cursor.config);
         }
+    }
+    bool editable = result && result->count && cursor.database != "@catalog";
+    if (category == 1 && property >= 5 && property <= 8)
+    {
+        size_t dirty = result ? result->edits.size() : 0;
+        if (property == 5)
+            return number(dirty != 0);
+        if (property == 6)
+            return number(dirty);
+        if (property == 8)
+            return number(editable);
+        if (args.start > std::max<size_t>(1, dirty))
+            return Error::Position;
+        unsigned count = std::min<size_t>(args.count, dirty+1-args.start);
+        auto next = args.start+count <= dirty ? args.start+count : 0;
+        std::string page = std::to_string(count)+'\x9b'+std::to_string(next)+'\x9b';
+        if (count)
+        {
+            auto it = std::next(result->edits.begin(), args.start-1);
+            for (unsigned i = 0; i < count; ++i)
+                page += std::to_string((it++)->first)+'\x9b';
+        }
+        response.assign(page.begin(), page.end());
+        return Error::None;
     }
     if (!result)
     {
@@ -298,12 +324,14 @@ Error inspect(const ResultSnapshot *result, const QueryProjection &projection, C
     bool exhausted = (cursor.flags & 2) || ((cursor.flags & 128) && !(cursor.config & 1));
     size_t delivered = cursor.flags & 128 ? 0 : cursor.delivered;
     unsigned position = args.row ? args.row : cursor.position;
+    if (category == 2 && (property == 4 || property == 5))
+        return !position ? unknown() : number(property == 5 ? editable : result->edits.contains(position));
     Geometry geometry{};
     ByteBuffer encoded;
     size_t current = 0;
     auto measure = [&](unsigned row, bool fields) {
         ByteBuffer typed;
-        if (result->readRow(row, typed).is_error())
+        if (result->effective(row, typed).is_error())
             return Error::Storage;
         encoded.clear();
         return render(typed, encoded, projection, fields, &geometry) == SQLITE_OK
@@ -340,6 +368,9 @@ Error inspect(const ResultSnapshot *result, const QueryProjection &projection, C
     }
     if (!position)
         return unknown();
+    if (category == 3 && (property == 14 || property == 15))
+        return number(property == 15 ? editable :
+            result->changed(position, order.empty() ? selected-1 : order[selected-1]));
     if (encoded.empty() || position != cursor.position)
     {
         // Raw sizes and tags remain available even if CSV quoting would overflow.
@@ -385,6 +416,7 @@ Error discover(uint8_t category, uint8_t property, std::string_view suffix, Reso
         case 6: return number(r.active);
         case 7: case 8: case 9: case 10: case 11: return unknown();
         case 12: return r.system ? unknown() : number(r.snapshot);
+        case 13: return !r.editing ? Error::Unsupported : r.system ? unknown() : number(r.editBytes);
         case 14: return r.system ? unknown() : scalar(out, "FILE");
         case 15: case 16: return number(4096);
         case 18: return number(2 * 1024 * 1024);
@@ -396,6 +428,8 @@ Error discover(uint8_t category, uint8_t property, std::string_view suffix, Reso
         }
     }
     constexpr unsigned features[] = {0,1,2,3,4,5,6,7,8,9,10,11,12,14,15,16,17,18,20,21,22,23,44,45,47};
+    constexpr unsigned editing[] = {0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,20,21,22,23,24,25,26,44,45,47};
+    std::span<const unsigned> supported = r.editing ? std::span<const unsigned>(editing) : std::span<const unsigned>(features);
     Selectors args;
     auto error = args.parse(suffix, property == 1 ? "f" : property == 6 ? "sn" : "");
     if (error != Error::None)
@@ -405,7 +439,7 @@ Error discover(uint8_t category, uint8_t property, std::string_view suffix, Reso
     case 1:
         if (suffix.empty())
             return Error::Request;
-        return number(std::ranges::find(features, args.feature) != std::end(features));
+        return number(std::ranges::find(supported, args.feature) != supported.end());
     case 2: return number(2);
     case 3: return number(0);
     case 4: return scalar(out, "1.0.0");
@@ -413,18 +447,18 @@ Error discover(uint8_t category, uint8_t property, std::string_view suffix, Reso
     case 6: break;
     default: return Error::Unsupported;
     }
-    if (args.start > std::size(features))
+    if (args.start > supported.size())
         return Error::Position;
-    unsigned count = std::min<unsigned>(args.count, std::size(features)+1-args.start);
+    unsigned count = std::min<unsigned>(args.count, supported.size()+1-args.start);
     std::string page;
     auto item = [&](unsigned n) {
         page += std::to_string(n);
         page += '\x9b';
     };
     item(count);
-    item(args.start+count <= std::size(features) ? args.start+count : 0);
+    item(args.start+count <= supported.size() ? args.start+count : 0);
     for (unsigned i = 0; i < count; ++i)
-        item(features[args.start-1+i]);
+        item(supported[args.start-1+i]);
     out.assign(page.begin(), page.end());
     return Error::None;
 }

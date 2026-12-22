@@ -38,6 +38,8 @@ public:
     size_t used = 0;
     success_is_true append(const ByteBuffer &row);
     success_is_true flush();
+    success_is_true effective(uint16_t position, ByteBuffer &row) const;
+    bool changed(uint16_t position, unsigned column) const;
     success_is_true readRow(uint16_t position, ByteBuffer &row) const;
 
 private:

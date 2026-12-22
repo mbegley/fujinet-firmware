@@ -763,6 +763,77 @@ TEST_CASE("Selectors compare full SQLite labels and change order atomically")
     CHECK(projection.order == std::vector<uint8_t>{1,0});
 }
 
+TEST_CASE("Staged values preserve typed baseline and enforce the edit budget")
+{
+    Fixture fixture;
+    fixture.create("CREATE TABLE t(x); INSERT INTO t VALUES(1)");
+    ReadQuery query;
+    REQUIRE(query.open(fixture.path) == SQLITE_OK);
+    auto render = [](const auto &typed, auto &row) { return QueryText::render(typed, row, {}, false); };
+    REQUIRE(query.execute("SELECT '1984',0,0.0,NULL,x''", 65536, render) == SQLITE_OK);
+    using State = QueryEdits::Result;
+    auto result = query.result();
+    auto set = [&](uint8_t column, std::string_view value, State expected = State::Changed) {
+        QueryEdits edit;
+        QueryProjection targets;
+        targets.order.push_back(column);
+        edit.begin(query.position(), targets);
+        INFO(value.substr(0,32));
+        REQUIRE(edit.value(query, value, render) == expected);
+    };
+    set(0,"1984",State::Unchanged);
+    set(0,"\\I1984");
+    CHECK(result->changed(1,0));
+    set(0,"1984",State::Unchanged);
+    set(0,"\\T1984");
+    CHECK(result->editBytes == 0);
+    set(1,"-9223372036854775808");
+    set(1," +9223372036854775807 ");
+    for (auto bad : {"", "+", "--1", "+-1", "1.0", "1e0", "9223372036854775808", "-9223372036854775809"})
+        set(1,bad,State::Invalid);
+    set(2,"-0");
+    CHECK(result->changed(1,2));
+    set(2,"-0.0",State::Unchanged);
+    set(2," 1.25E+1 ");
+    for (auto bad : {"NaN", "inf", "1.2a", "1e400", "1e-999", "1.0.1"})
+        set(2,bad,State::Invalid);
+    set(3,"",State::Invalid);
+    set(3,"\\T");
+    set(3,"\\N");
+    set(4,"\\B",State::Unchanged);
+    for (auto bad : {"", "00", "\\B0", "\\B0g"})
+        set(4,bad,State::Invalid);
+    set(4,"\\B009b");
+    set(0,"\\\\N");
+    set(0," \\xC3\\xA9\\x00\\x9B\\xff ");
+    for (auto bad : {"\\", "\\Nextra", "\\x2", "\\xgg"})
+        set(0,bad,State::Invalid);
+    auto row = query.takeRow();
+    CHECK(std::string(row.begin(),row.end()) == " \\xC3\\xA9\\x00\\x9B\\xFF ,9223372036854775807,12.5,\\N,\\B009B\x9b");
+    QueryEdits undo;
+    REQUIRE(undo.revert(query,3,0,render) == State::Changed);
+    CHECK(result->edits.empty());
+    set(0,std::string(4097,'a'),State::Limit);
+    set(0,std::string(4096,','),State::Changed);
+    set(3,std::string("\\T")+std::string(4096,'b'),State::Limit);
+    CHECK_FALSE(result->changed(1,3));
+    REQUIRE(undo.revert(query,3,0,render) == State::Changed);
+
+    REQUIRE(query.execute("SELECT '' FROM (SELECT 1 UNION ALL SELECT 2 UNION ALL SELECT 3 UNION ALL SELECT 4) a,"
+                          "(SELECT 1 UNION ALL SELECT 2 UNION ALL SELECT 3 UNION ALL SELECT 4) b,"
+                          "(SELECT 1 UNION ALL SELECT 2) c", 65536, render) == SQLITE_OK);
+    result = query.result();
+    for (unsigned i = 1; i <= 32; ++i)
+    {
+        REQUIRE(query.selectRow(i,render) == SQLITE_OK);
+        set(0,std::string(4096,'x'),i == 32 ? State::Limit : State::Changed);
+    }
+    CHECK(result->edits.size() == 31);
+    CHECK(result->editBytes <= ResultSnapshot::editLimit-QueryEdits::scratch);
+    REQUIRE(undo.revert(query,3,0,render) == State::Unchanged);
+    CHECK(result->editBytes == 0);
+}
+
 TEST_CASE("Confirmed SQL survives lost responses without re-executing mutations")
 {
     namespace fs = std::filesystem;
@@ -862,6 +933,53 @@ TEST_CASE("Confirmed SQL survives lost responses without re-executing mutations"
         return bytes;
     };
     protocol.configure({true, true, true});
+    {
+        start();
+        open(0, Op::OpenConfirmed, std::string_view("\xc0\0books",7));
+        sql("SELECT v FROM t");
+        std::string first("\1\0\0\0\1\0",6);
+        run(packet(0,Op::Edit,first));
+        CHECK(reply[34] == 2);
+        run(packet(0,Op::Position,first.substr(0,4)),7);
+        run(packet(0,Op::ValuePart,"1"));
+        auto last = packet(0,Op::Value,"2",1);
+        run(last);
+        CHECK(reply[32] == 12);
+        CHECK(reply[34] == 1);
+        CHECK(value() == 5);
+        run(packet(0,Op::Guard,""),8);
+        sql("BEGIN");
+        CHECK(reply[32] == 44);
+        sql("UPDATE t SET v=9");
+        sql("SELECT 1 WHERE 0",8);
+        CHECK(reply[60] == 0);
+        CHECK(protocol.receive(last).is_error());
+        auto undo = first;
+        undo[4] = 3;
+        run(packet(0,Op::Revert,undo));
+        CHECK(reply[32] == 36);
+        REQUIRE(protocol.read('Y',0,reply,length).is_success());
+        CHECK(reply[32] == '5');
+        run(packet(0,Op::Guard,""),7);
+        sql("SELECT v FROM t");
+        REQUIRE(protocol.read('Y',0,reply,length).is_success());
+        CHECK(reply[32] == '9');
+        sql("ROLLBACK");
+        run(packet(0,Op::Guard,""));
+        run(packet(0,Op::Edit,first));
+        run(packet(0,Op::Value,"42"));
+        protocol.expire();
+        protocol.clearExpired();
+        CHECK_FALSE(protocol.owns("books"));
+        CHECK(value() == 5);
+        open(0, Op::OpenConfirmed, std::string_view("\xc0\0books",7));
+        sql("SELECT v FROM t");
+        run(packet(0,Op::Edit,first));
+        run(packet(0,Op::Value,"99"));
+        start();
+        CHECK_FALSE(protocol.owns("books"));
+        CHECK(value() == 5);
+    }
     {
         start();
         open(0, Op::OpenConfirmed, std::string_view("\x80\0@CaTalog", 10));
@@ -1285,6 +1403,12 @@ TEST_CASE("Managed file identity, sidecars, alias reservations and catalog limit
     for (unsigned i = 1; i < 16; ++i)
         REQUIRE(catalog.create("a"+std::to_string(i)) == Change::Complete);
     CHECK(catalog.create("over") == Change::Limit);
+    ReadQuery owner;
+    REQUIRE(owner.open(file.string(), ReadQuery::Access::Disposable) == SQLITE_OK);
+    REQUIRE(owner.execute("BEGIN EXCLUSIVE", 65536, {}) == SQLITE_OK);
+    CHECK(catalog.create("locked") == Change::Limit);
+    CHECK_FALSE(fs::exists(dir/"fuji-locked.db"));
+    owner.close();
     CHECK_FALSE(fs::exists(dir/"fuji-over.db"));
     catalog.protect(file.string());
     CHECK(catalog.remove("a") == Change::Rejected);

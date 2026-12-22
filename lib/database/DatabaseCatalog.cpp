@@ -152,11 +152,23 @@ success_is_true DatabaseCatalog::list(std::vector<std::string> &names) const
 
 DatabaseCatalog::Change DatabaseCatalog::create(std::string_view name) const
 {
-    std::vector<std::string> names;
     if (!eligible(name, true))
         return Change::Rejected;
-    if (list(names).is_error() || names.size() >= 16)
-        return Change::Limit;
+    // LIST can omit locked databases. Reserve capacity for every candidate.
+    std::error_code scan;
+    unsigned occupied = 0;
+    fs::directory_iterator it(_root, scan);
+    for (; !scan && it != fs::directory_iterator(); it.increment(scan))
+    {
+        auto entry = it->path().filename().string();
+        for (auto &c : entry)
+            if (c >= 'A' && c <= 'Z')
+                c += 'a'-'A';
+        if (entry.starts_with("fuji-") && entry.ends_with(".db") && ++occupied >= 16)
+            return Change::Limit;
+    }
+    if (scan)
+        return Change::Rejected;
     auto file = path(name);
     auto filename = file.string();
     FILE *stream = std::fopen(filename.c_str(), "wbx");
