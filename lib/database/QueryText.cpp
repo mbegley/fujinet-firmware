@@ -366,4 +366,130 @@ Error inspect(const ResultSnapshot *result, const QueryProjection &projection, C
     default: return Error::Unsupported;
     }
 }
+
+Diagnostic local(uint8_t status)
+{
+    switch (status)
+    {
+    case 0: case 1: return {};
+    case 132: return {status, "ARGUMENT", "Check the operation and its arguments."};
+    case 135: return {status, "PERMISSION", "Operation denied. Check read-only access and SQL policy."};
+    case 136: return {status, "EOF", "End of result."};
+    case 137: return {status, "TRUNCATED", "Input record exceeds the caller buffer."};
+    case 144: return {status, "REQUEST", "Request failed. Check channel state and limits."};
+    case 146: return {status, "UNSUPPORTED", "Unsupported operation or flags."};
+    case 162: return {status, "FULL", "Database or storage full."};
+    case 170: return {status, "MISSING", "Database or selected name unavailable."};
+    case 171: return {status, "RANGE", "Row or column outside the result."};
+    default: return {status, "TRANSPORT", "Communication interrupted. Verify the session."};
+    }
+}
+
+Diagnostic failure(const ReadQuery::Execution &execution)
+{
+    if (!execution.code)
+        return {};
+    Diagnostic issue{144, "SQL", execution.message.data(), execution.extended, execution.truncated};
+    switch (execution.code)
+    {
+    case SQLITE_BUSY: case SQLITE_LOCKED: issue.symbol = "BUSY"; break;
+    case SQLITE_CONSTRAINT: issue.symbol = "CONSTRAINT"; break;
+    case SQLITE_FULL: issue.symbol = "FULL"; issue.native = 162; break;
+    case SQLITE_IOERR:
+        issue.symbol = "STORAGE";
+        if (!execution.engine)
+            issue.message = "Result storage failed.";
+        break;
+    case SQLITE_INTERRUPT: issue.symbol = "INTERRUPTED"; break;
+    }
+    return issue;
+}
+
+Error diagnostics(uint8_t category, uint8_t property, std::string_view suffix,
+                  const ReadQuery::Execution &execution, uint8_t outcome,
+                  Diagnostic request, ByteBuffer &response)
+{
+    auto unknown = [&]() { return scalar(response, "\\N"); };
+    auto number = [&](int64_t value) { return scalar(response, std::to_string(value)); };
+    auto sql = outcome == 2 ? failure(execution) : Diagnostic{};
+    if (category == 4)
+    {
+        if (!property || property == 6 || property > 9)
+            return Error::Unsupported;
+        if (!suffix.empty())
+            return Error::Request;
+        if (property == 7)
+            return number(outcome);
+        if (outcome != 1 && outcome != 2)
+            return unknown();
+        switch (property)
+        {
+        case 1: return number(outcome == 1);
+        case 2: return execution.changes ? number(*execution.changes) : unknown();
+        case 3: return execution.insertId ? number(*execution.insertId) : unknown();
+        case 4: return number(execution.hasResult);
+        case 5: return number(execution.micros/1000);
+        case 8: return sql.native ? number(sql.native) : unknown();
+        case 9: return sql.message ? label(response, sql.message) : unknown();
+        }
+    }
+    if (!property || property > 10)
+        return Error::Unsupported;
+    unsigned domain = 0, index = 0;
+    while (!suffix.empty())
+    {
+        if (suffix.size() < 3 || suffix[1] != '=')
+            return Error::Request;
+        auto key = suffix.front();
+        unsigned *value = key == 'd' && category == 5 ? &domain :
+                          key == 'i' && property == 10 ? &index : nullptr;
+        if (!value || *value)
+            return Error::Request;
+        auto end = suffix.data()+suffix.size();
+        auto parsed = std::from_chars(suffix.data()+2, end, *value);
+        if (parsed.ec != std::errc{})
+            return Error::Request;
+        if (!*value)
+            return key == 'i' ? Error::Position : Error::Request;
+        if (parsed.ptr == end)
+            break;
+        if (*parsed.ptr != ',' || parsed.ptr+1 == end)
+            return Error::Request;
+        suffix.remove_prefix(parsed.ptr+1-suffix.data());
+    }
+    if (domain > 2 || (property == 10 && !index))
+        return Error::Request;
+    auto issue = domain == 2 ? sql : request;
+    if (property == 10 && (index != 1 || !issue.native))
+        return Error::Position;
+    if (property == 6 || property == 7)
+        return number(issue.native != 0);
+    if (property == 8)
+        return number(issue.truncated);
+    if (!issue.native)
+        return unknown();
+    switch (property)
+    {
+    case 1: return label(response, issue.symbol);
+    case 2: return number(issue.native);
+    case 3: return label(response, issue.message);
+    case 4: return issue.extended ? number(issue.extended & 255) : unknown();
+    case 5: return issue.extended ? number(issue.extended) : unknown();
+    case 9: return number(0);
+    case 10:
+        response.clear();
+        for (auto value : {issue.symbol, issue.message})
+        {
+            if (response.empty())
+                response = {'\\','N',',','\\','N',','};
+            else
+                response.push_back(',');
+            if (escape(response, reinterpret_cast<const uint8_t *>(value), std::strlen(value), false, false) != SQLITE_OK)
+                return Error::Limit;
+        }
+        response.push_back(0x9b);
+        return Error::None;
+    default: return Error::Unsupported;
+    }
+}
 }

@@ -91,7 +91,8 @@ void QueryProtocol::Channel::clear()
     query.close();
     config = 2;
     sqlState = sqlOutcome = 0;
-    confirmedClient = false;
+    confirmedClient = diagnostics = errorsOnly = false;
+    issue = {};
     sqlCode = 0;
     execution = {};
     projection.order.clear();
@@ -110,6 +111,7 @@ void QueryProtocol::clearExpired()
 
 void QueryProtocol::clear()
 {
+    _failedOpen = {};
     for (auto &channel : _channels)
         channel.clear();
 }
@@ -189,7 +191,7 @@ success_is_true QueryProtocol::read(char command, uint16_t aux, Frame &frame, si
         frame[2] = 2;
         std::copy(_challenge.begin(), _challenge.end(), frame.begin()+4);
         frame[12] = 255;
-        frame[13] = 3;
+        frame[13] = 31;
         frame[20] = control;
         u16le_t maximum{};
         maximum = frame.size();
@@ -245,7 +247,15 @@ success_is_true QueryProtocol::read(char command, uint16_t aux, Frame &frame, si
 QueryProtocol::Error QueryProtocol::open(Channel &channel, std::string_view name)
 {
     auto canonical = normalize(name);
-    if (!DatabaseCatalog::valid(canonical))
+    if (canonical == "@errors" && channel.diagnostics)
+    {
+        if (channel.config & ~2)
+            return Error::Unsupported;
+        channel.errorsOnly = true;
+        channel.config = 2;
+        return Error::None;
+    }
+    if (_path.empty() || !DatabaseCatalog::valid(canonical))
         return Error::Missing;
     const std::string *path = nullptr;
     if (canonical == "books")
@@ -305,6 +315,9 @@ QueryProtocol::Error QueryProtocol::perform(Channel &channel, size_t budget)
         channel.request.operation != Operation::List &&
         channel.request.offset)
         return Error::Request;
+    if (channel.errorsOnly && channel.request.operation != Operation::Meta &&
+        channel.request.operation != Operation::Abandon && channel.request.operation != Operation::Close)
+        return Error::Unsupported;
     switch (channel.request.operation)
     {
     case Operation::Start:
@@ -315,11 +328,12 @@ QueryProtocol::Error QueryProtocol::perform(Channel &channel, size_t budget)
         return Error::None;
     case Operation::OpenConfirmed:
     case Operation::Open:
-        if (body.empty() || (body.front() & ~35))
+        channel.confirmedClient = channel.request.operation == Operation::OpenConfirmed;
+        channel.diagnostics = channel.confirmedClient && body.size() > 1 && !body[1];
+        if (body.empty() || (body.front() & ~(channel.diagnostics ? 51 : 35)))
             return Error::Unsupported;
         channel.config = body.front();
-        channel.confirmedClient = channel.request.operation == Operation::OpenConfirmed;
-        return open(channel, body.substr(1));
+        return open(channel, body.substr(channel.diagnostics ? 2 : 1));
     case Operation::Meta:
     case Operation::Config:
         return inspect(channel, body);
@@ -376,6 +390,8 @@ QueryProtocol::Error QueryProtocol::perform(Channel &channel, size_t budget)
     }
     channel.prefix.clear();
     channel.completed.sqlite = code;
+    if (channel.diagnostics && code == SQLITE_FULL)
+        return Error::Full;
     if (code == SQLITE_TOOBIG)
         return Error::Limit;
     if (code == SQLITE_IOERR)
@@ -397,25 +413,56 @@ void QueryProtocol::process(size_t legacyBytes)
     constexpr size_t pool = 2 * 1024 * 1024;
     constexpr size_t global = ResultSnapshot::quota + pool;
     channel.publish = {};
-    if (channel.request.operation == Operation::Execute)
-        channel.query.resetExecution();
+    auto previous = channel.query.execution();
     auto error = perform(channel, std::min<size_t>({1024 * 1024, pool - std::min(pool, used),
                                                   global - std::min(global, used + legacyBytes)}));
     auto &header = completed.header;
     header.flags = error == Error::None ? 2 : 3;
     header.error = static_cast<uint8_t>(error);
     completed.outcome = header.flags - 1;
-    if (channel.request.operation == Operation::Execute)
+    const auto op = channel.request.operation;
+    QueryText::Diagnostic issue{};
+    switch (error)
     {
-        if (!(channel.config & 2) && error == Error::Storage)
-            completed.outcome = 4;
-        channel.sqlOutcome = completed.outcome;
-        channel.execution = channel.request;
-        channel.sqlState = header.flags;
-        channel.sqlCode = completed.sqlite;
+    case Error::None: break;
+    case Error::Permission: issue = QueryText::local(135); break;
+    case Error::Missing: case Error::Conflict: issue = QueryText::local(170); break;
+    case Error::Request: issue = QueryText::local(op >= Operation::Field ? 132 : 144); break;
+    case Error::Position: issue = QueryText::local(171); break;
+    case Error::Unsupported: issue = QueryText::local(146); break;
+    case Error::Limit: issue = {144, "QUOTA", "Statement or result exceeds the service limit."}; break;
+    case Error::Busy: issue = {144, "BUSY", "Finish the pending operation first."}; break;
+    case Error::SQL: issue = {144, "POLICY", "Check statement count, parameters and SQL restrictions."}; break;
+    default: issue = QueryText::local(144); break;
     }
-    else if (channel.request.operation == Operation::Meta || channel.request.operation == Operation::Config)
+    if (op == Operation::Open || op == Operation::OpenConfirmed)
+        _failedOpen[channel.request.slot] = issue;
+    if (op == Operation::Execute)
+    {
+        const auto &attempt = channel.query.execution();
+        if (channel.diagnostics && error != Error::None && error != Error::Storage &&
+            (error == Error::Request || channel.errorsOnly || attempt.rejected || !attempt.code))
+        {
+            if (attempt.engine && completed.sqlite)
+                issue.extended = attempt.extended;
+            channel.query.restoreExecution(previous);
+            completed.outcome = 0;
+        }
+        else
+        {
+            if (!(channel.config & 2) && error == Error::Storage)
+                completed.outcome = 4;
+            channel.sqlOutcome = completed.outcome;
+            channel.execution = channel.request;
+            channel.sqlState = header.flags;
+            channel.sqlCode = completed.sqlite;
+            issue = {};
+        }
+    }
+    else if (op == Operation::Meta || op == Operation::Config)
         completed.sqlite = channel.sqlCode;
+    if (op != Operation::Meta)
+        channel.issue = issue;
     header.offset = channel.prefix.size();
     header.size = 32;
     bool transaction = channel.query.transaction();
@@ -602,18 +649,20 @@ QueryProtocol::Error QueryProtocol::inspect(Channel &channel, std::string_view b
         return Error::Position;
 
     auto suffix = body.substr(7);
+    if (channel.errorsOnly && category != 9)
+        return Error::Unsupported;
     if (channel.request.operation == Operation::Config)
     {
         if (!suffix.empty() || (category == 1 && property))
             return Error::Request;
         if (category == 2)
         {
-            if (property & ~35)
+            if (property & ~(channel.diagnostics ? 51 : 35))
                 return Error::Unsupported;
             if ((property & 2) && !(channel.config & 2))
                 return Error::Permission;
             uint8_t config = property | (channel.config & 2);
-            if (config != channel.config && position && !eof)
+            if (((config ^ channel.config) & 33) && position && !eof)
             {
                 int code = channel.query.selectRow(position, [&](const auto &typed, auto &row) {
                     return QueryText::render(typed, row, channel.projection, config & 32);
@@ -635,7 +684,46 @@ QueryProtocol::Error QueryProtocol::inspect(Channel &channel, std::string_view b
                              channel.database, channel.query.transaction(), channel.sqlOutcome};
     using Issue = QueryText::Error;
     ByteBuffer response;
-    switch (QueryText::inspect(result, channel.projection, cursor, category, property, suffix, response))
+    Issue resultCode;
+    if (channel.diagnostics && (category == 4 || category == 5 || category == 9))
+    {
+        auto issue = channel.issue;
+        if (category != 4)
+        {
+            if (suffix.empty())
+                return Error::Request;
+            uint8_t local = suffix.front();
+            if (local > 1 && local < 128)
+                return Error::Request;
+            suffix.remove_prefix(1);
+            if (category == 9)
+            {
+                if (!channel.errorsOnly)
+                    return Error::Unsupported;
+                if (suffix.empty() || suffix[0] < '0' || suffix[0] > '9')
+                    return Error::Request;
+                if (suffix[0] > '7')
+                    return Error::Position;
+                issue = _failedOpen[suffix[0]-'0'];
+                suffix.remove_prefix(1);
+                if (!suffix.empty())
+                {
+                    if (!suffix.starts_with(",i="))
+                        return Error::Request;
+                    suffix.remove_prefix(1);
+                }
+            }
+            if (local)
+                issue = QueryText::local(local);
+            if (category == 9 && issue.native == 170)
+                issue = {170, "MISSING_DB", "Database unavailable. Check the configured alias."};
+        }
+        resultCode = QueryText::diagnostics(category, property, suffix, channel.query.execution(),
+                                            channel.sqlOutcome, issue, response);
+    }
+    else
+        resultCode = QueryText::inspect(result, channel.projection, cursor, category, property, suffix, response);
+    switch (resultCode)
     {
     case Issue::Request: return Error::Request;
     case Issue::Position: return Error::Position;

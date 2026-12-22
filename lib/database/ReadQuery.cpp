@@ -220,14 +220,45 @@ int ReadQuery::execute(const std::string &sql, size_t budget, Renderer render)
     _action = 0;
     int code = run(sql, budget, render);
     _execution.code = code & 255;
-    int extended = sqlite3_extended_errcode(_connection);
-    _execution.extended = (extended & 255) == _execution.code ? extended : code;
-    if (code != SQLITE_OK)
-        sqlite3_snprintf(_execution.message.size(), _execution.message.data(), "%s",
-                         extended == _execution.extended ? sqlite3_errmsg(_connection) : sqlite3_errstr(code));
+    if (code != SQLITE_OK && (!_execution.engine || code == SQLITE_AUTH ||
+        code == SQLITE_READONLY || code == SQLITE_TOOBIG))
+        _execution.rejected = true;
     _execution.micros = std::chrono::duration_cast<std::chrono::microseconds>(
         std::chrono::steady_clock::now()-start).count();
     return code;
+}
+
+// Classify before finalize can change the connection error. Never publish
+// SQLite's unfiltered text, which can include identifiers, SQL and paths.
+void ReadQuery::captureError(int code)
+{
+    if (code == SQLITE_ROW || code == SQLITE_DONE || code == SQLITE_OK)
+        return;
+    _execution.engine = true;
+    _execution.extended = sqlite3_extended_errcode(_connection);
+    std::string_view text = sqlite3_errmsg(_connection);
+    _execution.truncated = text.size() >= _execution.message.size();
+    const char *message = sqlite3_errstr(code);
+    if (text.starts_with("no such table:"))
+        message = "Table not found. Check the database and table name.";
+    else if (text.starts_with("no such column:"))
+        message = "Column not found. Check the name or alias.";
+    else if (text.starts_with("no such function:"))
+        message = "Function unavailable.";
+    else if (text.find("syntax error") != text.npos || text == "incomplete input")
+        message = "SQL syntax error. Check spelling, quotes and punctuation.";
+    else if (text == "too many SQL variables" || text.starts_with("variable number must be"))
+    {
+        _execution.rejected = true;
+        message = "SQL parameters are unsupported.";
+    }
+    else if (_execution.extended == SQLITE_CONSTRAINT_FOREIGNKEY)
+        message = "Foreign key constraint failed.";
+    else if (_execution.extended == SQLITE_CONSTRAINT_PRIMARYKEY || _execution.extended == SQLITE_CONSTRAINT_UNIQUE)
+        message = "Duplicate key. Check unique values.";
+    else if (code == SQLITE_BUSY || code == SQLITE_LOCKED)
+        message = "Database locked. Check other transactions.";
+    sqlite3_snprintf(_execution.message.size(), _execution.message.data(), "%s", message);
 }
 
 int ReadQuery::run(const std::string &sql, size_t budget, const Renderer &render)
@@ -262,6 +293,7 @@ int ReadQuery::run(const std::string &sql, size_t budget, const Renderer &render
     const char *tail = nullptr;
     constexpr unsigned flags = SQLITE_PREPARE_NO_VTAB;
     int code = sqlite3_prepare_v3(_connection, sql.c_str(), -1, flags, &statement, &tail);
+    captureError(code);
     if (code == SQLITE_OK && (!statement || sqlite3_bind_parameter_count(statement) ||
         (_action ? sqlite3_column_count(statement) != 0 :
                    !sqlite3_stmt_readonly(statement) || !sqlite3_column_count(statement))))
@@ -270,18 +302,27 @@ int ReadQuery::run(const std::string &sql, size_t budget, const Renderer &render
     {
         sqlite3_stmt *extra = nullptr;
         code = sqlite3_prepare_v3(_connection, tail, -1, flags, &extra, nullptr);
-        if (extra)
-            code = SQLITE_ERROR;
+        if (extra || code != SQLITE_OK)
+        {
+            _execution.rejected = true;
+            captureError(code);
+            if (extra)
+                code = SQLITE_ERROR;
+        }
         sqlite3_finalize(extra);
     }
     if (code != SQLITE_OK || _action)
     {
         if (code == SQLITE_OK)
+        {
             code = sqlite3_step(statement);
+            captureError(code);
+        }
         int finish = sqlite3_finalize(statement);
         sqlite3_progress_handler(_connection, 0, nullptr, nullptr);
         if (code != SQLITE_DONE)
             return code;
+        captureError(finish);
         if (finish == SQLITE_OK && (_action == SQLITE_INSERT || _action == SQLITE_UPDATE || _action == SQLITE_DELETE))
         {
             _execution.changes = sqlite3_changes64(_connection);
@@ -296,6 +337,7 @@ int ReadQuery::run(const std::string &sql, size_t budget, const Renderer &render
     if (code == SQLITE_OK)
     {
         code = sqlite3_step(statement);
+        captureError(code);
         if (code == SQLITE_ROW || code == SQLITE_DONE)
         {
             int metadata = describe(statement, *candidate, budget);
@@ -321,14 +363,20 @@ int ReadQuery::run(const std::string &sql, size_t budget, const Renderer &render
         else if (candidate->append(row).is_error())
             code = SQLITE_IOERR;
         else
+        {
             code = sqlite3_step(statement);
+            captureError(code);
+        }
     }
     int finish = sqlite3_finalize(statement);
     sqlite3_progress_handler(_connection, 0, nullptr, nullptr);
     if (code != SQLITE_DONE)
         return code;
     if (finish != SQLITE_OK)
+    {
+        captureError(finish);
         return finish;
+    }
     if (candidate->flush().is_error())
         return SQLITE_IOERR;
     _position = candidate->count ? 1 : 0;

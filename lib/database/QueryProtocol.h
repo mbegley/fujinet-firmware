@@ -1,6 +1,6 @@
 #pragma once
 
-#include "ReadQuery.h"
+#include "QueryText.h"
 #include <array>
 #include <span>
 
@@ -39,7 +39,7 @@ public:
 
 private:
     enum class Error : uint8_t { None, Request, SQL, Missing, Limit, Cancelled, Storage,
-                                 Busy, Dirty, Conflict, Permission, Position, Unsupported, Stale };
+                                 Busy, Dirty, Conflict, Permission, Position, Unsupported, Stale, Full };
     struct Status
     {
         Header header;
@@ -62,7 +62,8 @@ private:
         Status completed{};
         uint8_t config = 2, sqlState = 0, sqlOutcome = 0;
         int sqlCode = 0;
-        bool confirmedClient = false;
+        bool confirmedClient = false, diagnostics = false, errorsOnly = false;
+        QueryText::Diagnostic issue{};
         Header execution{};
 
         QueryProjection projection;
@@ -83,6 +84,7 @@ private:
         void touch();
         void clear();
     };
+    std::array<QueryText::Diagnostic, control> _failedOpen{};
     uint16_t _cleanMinutes, _uploadMinutes;
     Error inspect(Channel &channel, std::string_view body);
     Error select(Channel &channel, std::string_view body);

@@ -24,4 +24,17 @@ struct Cursor
 enum class Error { None, Request, Position, Unsupported, Limit, Storage };
 Error inspect(const ResultSnapshot *result, const QueryProjection &projection, Cursor cursor,
               uint8_t category, uint8_t property, std::string_view suffix, ByteBuffer &response);
+
+struct Diagnostic
+{
+    uint8_t native = 0;
+    const char *symbol = nullptr, *message = nullptr;
+    int extended = 0;
+    bool truncated = false;
+};
+Diagnostic local(uint8_t native);
+Diagnostic failure(const ReadQuery::Execution &execution);
+Error diagnostics(uint8_t category, uint8_t property, std::string_view suffix,
+                  const ReadQuery::Execution &execution, uint8_t outcome,
+                  Diagnostic request, ByteBuffer &response);
 }

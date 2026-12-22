@@ -400,7 +400,7 @@ TEST_CASE("Query protocol fences generations and preserves the last published ro
     REQUIRE(protocol.read('H', 0, response, length).is_success());
     CHECK(length == 32);
     CHECK(response[12] == 255);
-    CHECK(response[13] == 3);
+    CHECK(response[13] == 31);
     CHECK(response[20] == 8);
     QueryProtocol::Header header;
     header.operation = Operation::Start;
@@ -859,6 +859,84 @@ TEST_CASE("Confirmed SQL survives lost responses without re-executing mutations"
         confirm(bytes);
         return bytes;
     };
+    // Negotiated diagnostics survive rejected requests and inspections.
+    {
+        start();
+        open(0, Op::OpenConfirmed, std::string_view("\x10\0books", 7));
+        auto inspect = [&](unsigned category, unsigned property, std::string_view suffix,
+                           std::string expected, unsigned error = 0, unsigned slot = 0, unsigned flags = 0) {
+            std::string body(category == 4 ? 7 : 8, 0);
+            body[0] = category;
+            body[1] = property;
+            body[6] = flags;
+            run(packet(slot, Op::Meta, body.append(suffix)), error);
+            if (error)
+                return;
+            REQUIRE(protocol.read('Y', 2048+4096*slot, reply, length).is_success());
+            expected += '\x9b';
+            CHECK(std::string(reinterpret_cast<char *>(reply.data()+32), expected.size()) == expected);
+        };
+        inspect(4, 1, "", "\\N");
+        inspect(4, 7, "", "0");
+        inspect(5, 6, "", "0");
+        inspect(5, 10, "i=1", "", 11);
+        sql("BEGIN");
+        inspect(4, 2, "", "\\N");
+        inspect(4, 4, "", "0");
+        sql("CREATE TABLE ids(id INTEGER PRIMARY KEY)");
+        inspect(4, 3, "", "\\N");
+        for (int n = 0; n < 2; ++n)
+        {
+            sql("INSERT INTO ids VALUES(-9223372036854775808)");
+            inspect(4, 2, "", "1");
+            inspect(4, 3, "", "-9223372036854775808");
+            sql("INSERT OR IGNORE INTO ids VALUES(-9223372036854775808)");
+            inspect(4, 2, "", "0");
+            inspect(4, 3, "", "\\N");
+            sql("DELETE FROM ids");
+            inspect(4, 2, "", "1");
+            sql("UPDATE ids SET id=7");
+            inspect(4, 2, "", "0");
+        }
+        sql("CREATE TABLE keys(id INTEGER PRIMARY KEY) WITHOUT ROWID");
+        sql("INSERT INTO keys VALUES(1)");
+        inspect(4, 3, "", "\\N");
+        sql("INSERT INTO child VALUES(99)", 2);
+        inspect(4, 2, "", "\\N");
+        inspect(4, 8, "", "144");
+        inspect(5, 4, "d=2", "19");
+        inspect(5, 5, "d=2", "787");
+        inspect(5, 10, "d=2,i=1", "\\N,\\N,CONSTRAINT,Foreign key constraint failed.");
+        inspect(5, 9, "d=2", "0");
+        inspect(5, 10, "d=2,i=2", "", 11);
+        inspect(5, 1, "d=3", "", 1);
+        sql("INSERT INTO ids VALUES(?)", 2);
+        CHECK(reply[60] == 0);
+        inspect(5, 1, "", "POLICY");
+        inspect(5, 4, "", "1");
+        inspect(5, 1, "d=2", "CONSTRAINT");
+        sql("ROLLBACK");
+        inspect(5, 6, "", "0");
+        inspect(4, 9, "", "\\N");
+        sql("SELECT * FROM " + std::string(160, 'x'), 2);
+        inspect(5, 8, "d=2", "1");
+        inspect(5, 3, "d=2", "Table not found. Check the database and table name.");
+        sql("INSERT INTO t VALUES(2,3),(3,4)", 10);
+        inspect(5, 2, "", "135");
+        sql("SELECT 1 WHERE 0");
+        inspect(4, 4, "", "1", 0, 0, 2);
+        inspect(5, 6, "d=2", "0", 0, 0, 2);
+        ++gen[1];
+        run(packet(1, Op::OpenConfirmed, std::string_view("\0\0absent", 8)), 3);
+        open(2, Op::OpenConfirmed, std::string_view("\0\0@errors", 9));
+        inspect(9, 2, "1", "170", 0, 2);
+        inspect(9, 10, "1,i=1", "\\N,\\N,MISSING_DB,Database unavailable. Check the configured alias.", 0, 2);
+        run(packet(2, Op::Execute, "SELECT 1"), 12);
+        inspect(9, 2, "1", "170", 0, 2);
+        start();
+        open(2, Op::OpenConfirmed, std::string_view("\0\0@errors", 9));
+        inspect(9, 6, "1", "0", 0, 2);
+    }
     auto first = start();
     for (unsigned i = 0; i < 8; ++i)
     {
@@ -1077,4 +1155,21 @@ TEST_CASE("Confirmed OPEN checks the disposable path independently of caller fla
     attempt(fs::relative(target), access, 0);
     fs::copy_file(file, dir/"Fuji-BOOKS.db");
     attempt(target, access, 3, true);
+}
+
+TEST_CASE("Diagnostic scalars and detail CSV use separate escaping")
+{
+    ByteBuffer bytes;
+    ReadQuery::Execution execution;
+    QueryText::Diagnostic issue{144, "REQUEST", "x,\"q\"\\N\n"};
+    auto check = [&](unsigned property, std::string_view suffix, std::string expected) {
+        REQUIRE(QueryText::diagnostics(5, property, suffix, execution, 0, issue, bytes) == QueryText::Error::None);
+        expected += '\x9b';
+        CHECK(std::string(bytes.begin(), bytes.end()) == expected);
+    };
+    check(3, "", "x,\"q\"\\\\N\\n");
+    check(10, "i=1", "\\N,\\N,REQUEST,\"x,\"\"q\"\"\\\\N\\n\"");
+    execution.micros = 1999;
+    REQUIRE(QueryText::diagnostics(4, 5, "", execution, 1, {}, bytes) == QueryText::Error::None);
+    CHECK(bytes == ByteBuffer{49, 155});
 }

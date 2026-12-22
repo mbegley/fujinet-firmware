@@ -19,11 +19,12 @@ public:
         int code = 0, extended = 0;
         int64_t micros = 0;
         std::array<char, 128> message{};
-        bool hasResult = false;
+        bool hasResult = false, engine = false, truncated = false;
+        bool rejected = false;
     };
     int open(const std::string &path, Access access = Access::ReadOnly);
     bool transaction() const { return _connection && !sqlite3_get_autocommit(_connection); }
-    void resetExecution() { _execution = {}; }
+    void restoreExecution(const Execution &previous) { _execution = previous; }
     const Execution &execution() const { return _execution; }
     void close();
     int execute(const std::string &sql, size_t budget, Renderer render);
@@ -39,6 +40,7 @@ private:
     int _action = 0;
     std::optional<int64_t> _insert;
     static int authorize(void *, int, const char *, const char *, const char *, const char *);
+    void captureError(int code);
     int run(const std::string &, size_t, const Renderer &);
     static int progress(void *context);
     sqlite3 *_connection = nullptr;

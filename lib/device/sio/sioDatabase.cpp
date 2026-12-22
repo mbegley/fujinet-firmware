@@ -12,7 +12,8 @@ void sioDatabase::registerConfigured()
     const char *writes = std::getenv("FUJINET_CONSOLE_WRITES");
     if (writes && *writes && (!books || !*books))
         Debug_println("Database writes disabled: console database missing");
-    if ((!demo || !*demo) && (!books || !*books))
+    const char *errors = std::getenv("FUJINET_QUERY_ERRORS");
+    if ((!demo || !*demo) && (!books || !*books) && !(errors && std::string_view(errors) == "1"))
         return;
     if (SYSTEM_BUS.hasDevice(FUJI_DEVICEID::DATABASE))
         return;

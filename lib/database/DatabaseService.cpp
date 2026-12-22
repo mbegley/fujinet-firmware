@@ -275,12 +275,14 @@ success_is_true DatabaseService::page(uint16_t number, std::array<uint8_t, 256> 
 void DatabaseService::configureQuery(const char *path, const char *root)
 {
     std::lock_guard lock(_mutex);
-    if (!_query && path && *path)
+    const char *errors = std::getenv("FUJINET_QUERY_ERRORS");
+    if (!_query && ((path && *path) || (errors && std::string_view(errors) == "1")))
     {
         const char *writes = std::getenv("FUJINET_QUERY_WRITES");
         auto access = writes && std::string_view(writes) == "disposable"
             ? ReadQuery::Access::Disposable : ReadQuery::Access::ReadOnly;
-        _query = std::make_unique<QueryProtocol>(path, root, std::getenv("FUJINET_QUERY_ARCHIVE_DB"), access);
+        _query = std::make_unique<QueryProtocol>(path ? path : "", root,
+            path && *path ? std::getenv("FUJINET_QUERY_ARCHIVE_DB") : nullptr, access);
     }
 }
 
