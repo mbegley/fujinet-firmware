@@ -20,6 +20,7 @@ public:
     };
     struct Execution
     {
+        std::string sql;
         std::optional<int64_t> changes, insertId;
         int code = 0, extended = 0;
         int64_t micros = 0;
@@ -37,6 +38,9 @@ public:
     void restoreExecution(const Execution &previous) { _execution = previous; }
     const Execution &execution() const { return _execution; }
     void close();
+    enum class Spelling { Compact, SourceMask };
+    static std::string normalizeSql(std::string_view input, Spelling spelling = Spelling::Compact);
+    void enableReload(bool enabled) { _reload = enabled; }
     void enableSave(bool enabled) { _save = enabled; }
     int save(uint16_t position, size_t budget, const Renderer &render, bool &changed);
     int execute(const std::string &sql, size_t budget, Renderer render);
@@ -50,7 +54,7 @@ public:
     size_t bytes() const { return _result ? _result->used + _result->metadataBytes : 0; }
 
 private:
-    bool _save = false, _internal = false, _persisting = false;
+    bool _reload = false, _save = false, _internal = false, _persisting = false;
     Execution _execution;
     Access _access = Access::ReadOnly;
     int _action = 0;

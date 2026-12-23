@@ -7,7 +7,8 @@ namespace QueryText
 {
 namespace
 {
-int escape(ByteBuffer &row, const uint8_t *data, size_t length, bool fields, bool blob)
+int escape(ByteBuffer &row, const uint8_t *data, size_t length, bool fields, bool blob,
+           size_t limit = ResultSnapshot::maxRow)
 {
     constexpr char hex[] = "0123456789ABCDEF";
     bool quoted = !fields && !blob && (!length || std::memchr(data, ',', length) ||
@@ -18,7 +19,7 @@ int escape(ByteBuffer &row, const uint8_t *data, size_t length, bool fields, boo
         row.insert(row.end(), {'\\','B'});
     for (size_t pos = 0; pos < length; ++pos)
     {
-        if (row.size() >= ResultSnapshot::maxRow)
+        if (row.size() >= limit)
             return SQLITE_TOOBIG;
         uint8_t byte = data[pos];
         if (blob || byte < 32 || byte > 126)
@@ -45,7 +46,7 @@ int escape(ByteBuffer &row, const uint8_t *data, size_t length, bool fields, boo
     }
     if (quoted)
         row.push_back('"');
-    return row.size() < ResultSnapshot::maxRow ? SQLITE_OK : SQLITE_TOOBIG;
+    return row.size() < limit ? SQLITE_OK : SQLITE_TOOBIG;
 }
 }
 
@@ -173,6 +174,24 @@ const char *typeName(uint8_t tag)
     default: return "\\N";
     }
 }
+}
+
+Error provenance(const ResultSnapshot *result, const ReadQuery::Execution &execution,
+                 uint8_t category, uint8_t property, ByteBuffer &response)
+{
+    bool eligible = result && !result->originSql.empty();
+    if (category == 1 && property == 10)
+        return scalar(response, eligible ? "1" : "0");
+    const auto sql = category == 4 ? execution.sql :
+                     eligible ? ReadQuery::normalizeSql(result->originSql) : std::string{};
+    if (sql.empty())
+        return scalar(response, "\\N");
+    // Printable SQL can double in length when escaping backslashes.
+    response.reserve(2*sql.size()+1);
+    if (escape(response, reinterpret_cast<const uint8_t *>(sql.data()), sql.size(), true, false, 8193) != SQLITE_OK)
+        return Error::Limit;
+    response.push_back(0x9b);
+    return Error::None;
 }
 
 Error inspect(const ResultSnapshot *result, const QueryProjection &projection, Cursor cursor,
@@ -454,7 +473,10 @@ Error discover(uint8_t category, uint8_t property, std::string_view suffix, Reso
     constexpr unsigned editing[] = {0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,20,21,22,23,24,25,26,44,45,47};
     std::span<const unsigned> supported = r.editing ? std::span<const unsigned>(editing) : std::span<const unsigned>(features);
     constexpr unsigned saves[] = {0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,20,21,22,23,24,25,26,27,28,29,30,44,45,47};
-    if (r.saving)
+    constexpr unsigned reloads[] = {0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,20,21,22,23,24,25,26,27,28,29,30,31,44,45,47};
+    if (r.reload)
+        supported = reloads;
+    else if (r.saving)
         supported = saves;
     Selectors args;
     auto error = args.parse(suffix, property == 1 ? "f" : property == 6 ? "sn" : "");

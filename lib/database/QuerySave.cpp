@@ -61,10 +61,13 @@ success_is_true ordinary(sqlite3 *db, Source &source)
 }
 }
 
-sqlite3_stmt *QuerySave::captureKeys(sqlite3 *db, sqlite3_stmt *original, ResultSnapshot &result)
+sqlite3_stmt *QuerySave::captureKeys(sqlite3 *db, sqlite3_stmt *original, ResultSnapshot &result, bool normalized)
 {
     std::string_view sql(sqlite3_sql(original));
-    auto suffix = projection(sql);
+    std::string mask;
+    if (normalized)
+        mask = ReadQuery::normalizeSql(sql, ReadQuery::Spelling::SourceMask);
+    auto suffix = projection(normalized ? std::string_view(mask) : sql);
     int columns = sqlite3_column_count(original);
     if (suffix.empty() || columns > 16)
         return nullptr;
@@ -85,7 +88,10 @@ sqlite3_stmt *QuerySave::captureKeys(sqlite3 *db, sqlite3_stmt *original, Result
         for (const auto &source : sources)
             query += "," + quotedName(source.alias) + "." + quotedName(source.link);
     query += " ";
-    query += suffix;
+    query += sql.substr(sql.size()-suffix.size());
+    // Hidden keys may push a comment-heavy read past the prepare limit.
+    if (normalized && query.size() > 4096)
+        query = ReadQuery::normalizeSql(query);
     auto stmt = prepare(db, query);
     unsigned hidden = sources.size() == 2 ? 4 : 1;
     if (!stmt || sqlite3_column_count(stmt.get()) != columns+static_cast<int>(hidden))

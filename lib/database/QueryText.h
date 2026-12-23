@@ -23,6 +23,8 @@ struct Cursor
     bool editing = false, saving = false;
 };
 enum class Error { None, Request, Position, Unsupported, Limit, Storage };
+Error provenance(const ResultSnapshot *result, const ReadQuery::Execution &execution,
+                 uint8_t category, uint8_t property, ByteBuffer &response);
 Error inspect(const ResultSnapshot *result, const QueryProjection &projection, Cursor cursor,
               uint8_t category, uint8_t property, std::string_view suffix, ByteBuffer &response);
 
@@ -41,6 +43,7 @@ struct Resources
     std::string_view handler;
     bool editing = false, saving = false;
     size_t editBytes = 0;
+    bool reload = false;
 };
 Error discover(uint8_t category, uint8_t property, std::string_view suffix, Resources resources, ByteBuffer &out);
 Diagnostic local(uint8_t native);

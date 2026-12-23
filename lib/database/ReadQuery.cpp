@@ -122,6 +122,64 @@ bool matches(std::string_view token, const char *literal)
 }
 }
 
+// Keep SQLite's input intact. This spelling is for provenance and source analysis.
+std::string ReadQuery::normalizeSql(std::string_view input, Spelling spelling)
+{
+    std::string out;
+    out.reserve(input.size());
+    bool space = false;
+    while (!input.empty())
+    {
+        size_t skip = 0;
+        if (input.starts_with("--"))
+            skip = std::min(input.size(), input.find('\n'));
+        else if (input.size() > 2 && input.starts_with("/*"))
+        {
+            auto end = input.find("*/", 2);
+            skip = end == input.npos ? input.size() : end + 2;
+        }
+        else if (std::string_view(" \t\n\r\f").find(input.front()) != input.npos)
+            skip = 1;
+        if (skip)
+        {
+            if (spelling == Spelling::SourceMask)
+                out.append(skip, ' ');
+            else
+                space = !out.empty();
+            input.remove_prefix(skip);
+            continue;
+        }
+        if (space)
+            out.push_back(' ');
+        space = false;
+        char first = input.front();
+        size_t length = 1;
+        if (first == '\'' || first == '"' || first == 0x60 || first == '[')
+        {
+            char end = first == '[' ? ']' : first;
+            while (length < input.size())
+            {
+                if (input[length++] != end)
+                    continue;
+                if (end == ']' || length == input.size() || input[length] != end)
+                    break;
+                ++length;
+            }
+        }
+        // Preserve byte offsets and delimiters for the conservative source parser.
+        if (spelling == Spelling::SourceMask && first == '\'' && length >= 2)
+        {
+            out.push_back(first);
+            out.append(length-2, ' ');
+            out.push_back(first);
+        }
+        else
+            out.append(input.substr(0, length));
+        input.remove_prefix(length);
+    }
+    return out;
+}
+
 int ReadQuery::authorize(void *context, int action, const char *, const char *argument,
                          const char *schema, const char *source)
 {
@@ -296,7 +354,13 @@ void ReadQuery::captureError(int code)
 
 int ReadQuery::run(const std::string &sql, size_t budget, const Renderer &render)
 {
-    std::string_view input(sql);
+    if (_reload)
+    {
+        if (sql.size() > 4096 || sql.find('\0') != sql.npos)
+            return SQLITE_TOOBIG;
+        _execution.sql = normalizeSql(sql);
+    }
+    std::string_view input(_reload ? _execution.sql : sql);
     auto verb = word(input);
     if (_access == Access::Disposable)
     {
@@ -370,7 +434,7 @@ int ReadQuery::run(const std::string &sql, size_t budget, const Renderer &render
     if (_save && _access == Access::Disposable && !transaction())
     {
         _internal = true;
-        auto keyed = QuerySave::captureKeys(_connection, statement, *candidate);
+        auto keyed = QuerySave::captureKeys(_connection, statement, *candidate, _reload);
         _internal = false;
         if (keyed)
         {
@@ -434,7 +498,7 @@ int ReadQuery::run(const std::string &sql, size_t budget, const Renderer &render
         return SQLITE_IOERR;
     if (!candidate->sources.empty())
     {
-        size_t identity = sql.size()+4096+candidate->links.capacity()*sizeof(int64_t);
+        size_t identity = 4096+candidate->links.capacity()*sizeof(int64_t);
         for (const auto &source : candidate->sources)
             identity += source.keys.capacity()*sizeof(int64_t);
         for (const auto &field : candidate->fields)
@@ -442,6 +506,12 @@ int ReadQuery::run(const std::string &sql, size_t budget, const Renderer &render
         if (identity+candidate->metadataBytes+candidate->used > budget)
             return SQLITE_TOOBIG;
         candidate->metadataBytes += identity;
+    }
+    if (_reload || !candidate->sources.empty())
+    {
+        if (sql.size()+candidate->metadataBytes+candidate->used > budget)
+            return SQLITE_TOOBIG;
+        candidate->metadataBytes += sql.size();
         candidate->originSql = sql;
     }
     _position = candidate->count ? 1 : 0;

@@ -602,7 +602,8 @@ TEST_CASE("Eight independent Q slots share admission, expiry and a reset fence")
     start();
     complete(8);
     std::copy_n(reply.begin()+4, 8, header.session.begin());
-    for (int i = 0; i < 8; ++i)
+    queue(0, Op::OpenReload, 1, std::string_view("\xc2\0books",7));
+    for (int i = 1; i < 8; ++i)
         queue(i, Op::Open, 1, "\002BoOkS");
     for (int i = 0; i < 8; ++i)
     {
@@ -626,6 +627,13 @@ TEST_CASE("Eight independent Q slots share admission, expiry and a reset fence")
         queue(i, Op::Execute, 3, large);
         complete(i, i == 2 ? 4 : 0);
     }
+    REQUIRE(protocol.read('Y', 0, reply, size).is_success());
+    auto beforeReload = reply;
+    queue(0, Op::Reload, 4, "");
+    complete(0, 4);
+    CHECK(reply[60] == 0);
+    REQUIRE(protocol.read('Y', 0, reply, size).is_success());
+    CHECK(reply == beforeReload);
     REQUIRE(protocol.read('Y', 8192, reply, size).is_success());
     CHECK(reply[32] == '2');
     queue(4, Op::Execute, 3, "SELECT NULL,'\\N',x'',x'009b',cast(x'c29b00222c' AS TEXT)");
@@ -1044,6 +1052,147 @@ TEST_CASE("Save bounds validation, rejects trigger effects and rolls back fanout
     CHECK(q.bytes() == 0);
 }
 
+TEST_CASE("SQL provenance follows SQLite quoting, whitespace and comment boundaries")
+{
+    Fixture fixture;
+    fixture.create("CREATE TABLE t(id INTEGER PRIMARY KEY,v TEXT);INSERT INTO t VALUES(1,'a -- union /*');");
+    ReadQuery q;
+    q.enableSave(true);
+    q.enableReload(true);
+    REQUIRE(q.open(fixture.path, ReadQuery::Access::Disposable) == SQLITE_OK);
+    auto csv = [](const auto &typed, auto &row) { return QueryText::render(typed, row, {}, false); };
+    auto compare = [&](std::string input, std::string compact) {
+        INFO(input);
+        CHECK(ReadQuery::normalizeSql(input) == compact);
+        REQUIRE(q.execute(input,65536,csv) == SQLITE_OK);
+        CHECK(q.result()->originSql == input);
+        CHECK(q.execution().sql == compact);
+        auto row = q.takeRow();
+        auto count = q.result()->count;
+        auto sources = q.result()->sources.size();
+        REQUIRE(q.execute(compact,65536,csv) == SQLITE_OK);
+        CHECK(q.takeRow() == row);
+        CHECK(q.result()->count == count);
+        CHECK(q.result()->sources.size() == sources);
+    };
+    compare(" -- pre\r still\nSELECT\t\r\n\f  1-/**/-2   -- eof","SELECT 1- -2");
+    compare("SELECT 'War  and  Peace', 'it''s /* */ --' /* /* */  ; -- eof",
+            "SELECT 'War  and  Peace', 'it''s /* */ --' ;");
+    compare(R"(SELECT 1 AS "a""  --", 2 AS `b``  /*`, 3 AS [--  ])",
+            R"(SELECT 1 AS "a""  --", 2 AS `b``  /*`, 3 AS [--  ])");
+    compare("SELECT  1 /* unfinished", "SELECT 1");
+    compare("SELECT/**/v/**/FROM t WHERE v='a -- union /*' -- eof",
+            "SELECT v FROM t WHERE v='a -- union /*'");
+    REQUIRE(q.result()->sources.size() == 1);
+    compare("SELECT v -- line\n FROM t", "SELECT v FROM t");
+    REQUIRE(q.result()->sources.size() == 1);
+    std::string padded = "SELECT v FROM t /*";
+    padded.resize(4094,'x');
+    compare(padded+"*/", "SELECT v FROM t");
+    REQUIRE(q.result()->sources.size() == 1);
+    compare("SELECT/**/DISTINCT v FROM t","SELECT DISTINCT v FROM t");
+    CHECK(q.result()->sources.empty());
+    CHECK(ReadQuery::normalizeSql("SELECT 'bad  --") == "SELECT 'bad  --");
+    CHECK(ReadQuery::normalizeSql("SELECT 1 /*") == "SELECT 1 /*");
+    CHECK(ReadQuery::normalizeSql("SELECT\v1") == "SELECT\v1");
+    for (auto input : {"","-- only","/* only */", "SELECT 1 /*","SELECT 'bad  --", "SELECT ?",
+                       "SELECT 1; -- hide\n DELETE FROM t", "UP/**/DATE t SET v=1",
+                       "UPDATE/**/OR/**/REPLACE t SET v=1", "SELECT/**/load_extension('x')",
+                       "UPDATE t SET v=2 RETURNING v"})
+    {
+        INFO(input);
+        CHECK(q.execute(input,65536,csv) != SQLITE_OK);
+        CHECK(q.result()->originSql == "SELECT DISTINCT v FROM t");
+    }
+    REQUIRE(q.execute("-- prefix\nUPDATE/**/t SET v=3",65536,csv) == SQLITE_OK);
+    CHECK(q.execution().changes == 1);
+    CHECK(q.execution().sql == "UPDATE t SET v=3");
+}
+
+TEST_CASE("Fresh read rebuilds metadata, schema proof and membership before publication")
+{
+    Fixture fixture;
+    fixture.create("CREATE TABLE t(id INTEGER PRIMARY KEY,v INTEGER);INSERT INTO t VALUES(1,1),(2,2);");
+    ReadQuery q;
+    q.enableReload(true);
+    q.enableSave(true);
+    REQUIRE(q.open(fixture.path,ReadQuery::Access::Disposable) == SQLITE_OK);
+    auto peer = [&](const char *sql) {
+        sqlite3 *db = nullptr;
+        REQUIRE(sqlite3_open(fixture.path.c_str(),&db) == SQLITE_OK);
+        REQUIRE(sqlite3_exec(db,sql,nullptr,nullptr,nullptr) == SQLITE_OK);
+        REQUIRE(sqlite3_close(db) == SQLITE_OK);
+    };
+    auto csv = [](const auto &typed, auto &row) { return QueryText::render(typed,row,{},false); };
+    auto run = [&](std::string text, int expected = SQLITE_OK, size_t budget = 65536) {
+        INFO(text);
+        REQUIRE(q.execute(text,budget,csv) == expected);
+    };
+    auto row = [&](unsigned pos) {
+        REQUIRE(q.selectRow(pos,csv) == SQLITE_OK);
+        auto bytes = q.takeRow();
+        return std::string(bytes.begin(),bytes.end()-1);
+    };
+    run("SELECT v*2 FROM t WHERE v>2 ORDER BY v DESC");
+    CHECK(q.result()->count == 0);
+    peer("UPDATE t SET v=5 WHERE id=1;INSERT INTO t VALUES(3,4);DELETE FROM t WHERE id=2");
+    run(q.result()->originSql);
+    CHECK(q.result()->count == 2);
+    CHECK(row(1) == "10");
+    CHECK(row(2) == "8");
+    auto old = q.result();
+    peer("DELETE FROM t");
+    run(old->originSql,SQLITE_TOOBIG,1);
+    REQUIRE(q.result() == old);
+    CHECK(q.position() == 2);
+    CHECK(row(2) == "8");
+    run(old->originSql);
+    CHECK(q.position() == 0);
+    CHECK(q.result()->columns == 1);
+    run("SELECT count(*) FROM t");
+    CHECK(row(1) == "0");
+    peer("INSERT INTO t VALUES(4,7)");
+    run(q.result()->originSql);
+    CHECK(row(1) == "1");
+    run("SELECT v FROM t");
+    peer("ALTER TABLE t RENAME COLUMN v TO cost");
+    run(q.result()->originSql,SQLITE_ERROR);
+    CHECK(row(1) == "7");
+    run("SELECT * FROM t");
+    peer("ALTER TABLE t ADD COLUMN name TEXT DEFAULT 'A'");
+    run(q.result()->originSql);
+    CHECK(row(1) == "4,7,A");
+    peer("ALTER TABLE t DROP COLUMN cost");
+    run(q.result()->originSql);
+    CHECK(row(1) == "4,A");
+    CHECK(q.result()->metadata[1].label == "name");
+    peer("DROP TABLE t");
+    run(q.result()->originSql,SQLITE_ERROR);
+    CHECK(row(1) == "4,A");
+    peer("CREATE TABLE t(x);INSERT INTO t VALUES(9)");
+    run(q.result()->originSql);
+    CHECK(q.result()->sources.empty());
+    CHECK(row(1) == "9");
+    peer("DROP TABLE t;CREATE TABLE t(id INTEGER PRIMARY KEY,n);INSERT INTO t VALUES(77,10)");
+    run("BEGIN");
+    run("UPDATE t SET n=11");
+    run(q.result()->originSql);
+    CHECK(q.transaction());
+    CHECK(row(1) == "77,11");
+    CHECK(q.result()->sources.empty());
+    run("ROLLBACK");
+    run(q.result()->originSql);
+    CHECK(row(1) == "77,10");
+    REQUIRE(q.result()->sources.size() == 1);
+    CHECK(q.result()->sources[0].keys[0] == 77);
+    run("SELECT count(*) FROM t a,t b");
+    CHECK(row(1) == "1");
+    peer("WITH RECURSIVE nums(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM nums WHERE i<1500) "
+         "INSERT INTO t(n) SELECT i FROM nums");
+    run(q.result()->originSql,SQLITE_INTERRUPT);
+    CHECK(row(1) == "1");
+}
+
 TEST_CASE("Confirmed SQL survives lost responses without re-executing mutations")
 {
     namespace fs = std::filesystem;
@@ -1143,6 +1292,39 @@ TEST_CASE("Confirmed SQL survives lost responses without re-executing mutations"
         return bytes;
     };
     protocol.configure({true, true, true});
+    {
+        start();
+        open(0,Op::OpenReload,std::string_view("\xc0\0books",7));
+        auto reload = [&](unsigned error = 0) {
+            auto bytes = packet(0,Op::Reload,"");
+            run(bytes,error);
+            CHECK(protocol.receive(packet(0,Op::Reload,"")).is_error());
+            --seq[0];
+            confirm(bytes);
+        };
+        reload(11);
+        CHECK(reply[60] == 0);
+        sql("SELECT v FROM t");
+        sql("UPDATE t SET v=6");
+        reload();
+        CHECK(reply[34] == 1);
+        REQUIRE(protocol.read('Y',0,reply,length).is_success());
+        CHECK(reply[3] == 80);
+        CHECK(reply[32] == '6');
+        sql("UPDATE t SET v=5");
+        run(packet(0,Op::Append,"SELECT "));
+        reload(7);
+        run(packet(0,Op::Abandon,""));
+        open(1,Op::OpenSave,std::string_view("\xc2\0books",7));
+        run(packet(1,Op::Reload,""),12);
+        open(2,Op::OpenReload,std::string_view("\xc2\0@system",9));
+        run(packet(2,Op::Reload,""),12);
+        open(3,Op::OpenReload,std::string_view("\xc2\0@errors",9));
+        run(packet(3,Op::Reload,""),12);
+        open(4,Op::OpenReload,std::string_view("\xc2\0@catalog",10));
+        run(packet(4,Op::Execute,"LIST DATABASES"));
+        run(packet(4,Op::Reload,""),12);
+    }
     {
         start();
         open(0, Op::OpenSave, std::string_view("\xc0\0books",7));
