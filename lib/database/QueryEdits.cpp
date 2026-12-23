@@ -63,16 +63,17 @@ int hex(std::string_view &input)
     input.remove_prefix(2);
     return value;
 }
+}
 
-QueryEdits::Result decode(std::string_view input, uint8_t tag, ByteBuffer &out)
+QueryEdits::Result QueryEdits::decode(std::string_view input, uint8_t tag, ByteBuffer &out, bool editing)
 {
     using Result = QueryEdits::Result;
-    if (input == "\\N")
+    if (editing && input == "\\N")
     {
         out = {'N',0,0};
         return Result::Pending;
     }
-    if (input.size() >= 2 && input.front() == '\\' && std::string_view("TIRB").find(input[1]) != input.npos)
+    if (editing && input.size() >= 2 && input.front() == '\\' && std::string_view("TIRB").find(input[1]) != input.npos)
     {
         tag = input[1] == 'R' ? 'F' : input[1];
         input.remove_prefix(2);
@@ -125,7 +126,6 @@ QueryEdits::Result decode(std::string_view input, uint8_t tag, ByteBuffer &out)
     std::memcpy(out.data()+1, &size, 2);
     return Result::Pending;
 }
-}
 
 success_is_true ResultSnapshot::effective(uint16_t position, ByteBuffer &row) const
 {
@@ -162,7 +162,7 @@ QueryEdits::Result QueryEdits::value(ReadQuery &query, std::string_view input, c
     if (target.empty())
         return Result::Invalid;
     ByteBuffer value;
-    auto result = decode(input, target.front(), value);
+    auto result = decode(input, target.front(), value, true);
     if (result != Result::Pending)
         return result;
     size_t total = value.size();

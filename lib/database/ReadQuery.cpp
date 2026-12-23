@@ -1,4 +1,5 @@
 #include "QuerySave.h"
+#include "Persistence.h"
 #include <algorithm>
 #include <charconv>
 #include <cmath>
@@ -142,7 +143,7 @@ std::string ReadQuery::normalizeSql(std::string_view input, Spelling spelling)
             skip = 1;
         if (skip)
         {
-            if (spelling == Spelling::SourceMask)
+            if (spelling != Spelling::Compact)
                 out.append(skip, ' ');
             else
                 space = !out.empty();
@@ -154,7 +155,8 @@ std::string ReadQuery::normalizeSql(std::string_view input, Spelling spelling)
         space = false;
         char first = input.front();
         size_t length = 1;
-        if (first == '\'' || first == '"' || first == 0x60 || first == '[')
+        bool quoted = first == '\'' || first == '"' || first == 0x60 || first == '[';
+        if (quoted)
         {
             char end = first == '[' ? ']' : first;
             while (length < input.size())
@@ -167,7 +169,9 @@ std::string ReadQuery::normalizeSql(std::string_view input, Spelling spelling)
             }
         }
         // Preserve byte offsets and delimiters for the conservative source parser.
-        if (spelling == Spelling::SourceMask && first == '\'' && length >= 2)
+        if (spelling == Spelling::ParameterMask && quoted)
+            out.append(length, ' ');
+        else if (spelling == Spelling::SourceMask && first == '\'' && length >= 2)
         {
             out.push_back(first);
             out.append(length-2, ' ');
@@ -290,7 +294,7 @@ int ReadQuery::open(const std::string &path, Access access)
     }
     sqlite3_limit(_connection, SQLITE_LIMIT_LENGTH, 16384);
     sqlite3_limit(_connection, SQLITE_LIMIT_SQL_LENGTH, 4096);
-    sqlite3_limit(_connection, SQLITE_LIMIT_VARIABLE_NUMBER, 0);
+    sqlite3_limit(_connection, SQLITE_LIMIT_VARIABLE_NUMBER, _binding ? 16 : 0);
     sqlite3_limit(_connection, SQLITE_LIMIT_EXPR_DEPTH, 64);
     sqlite3_limit(_connection, SQLITE_LIMIT_COMPOUND_SELECT, 32);
     sqlite3_limit(_connection, SQLITE_LIMIT_VDBE_OP, 32768);
@@ -303,13 +307,13 @@ int ReadQuery::progress(void *context)
     return ++query._ticks >= 20000 || std::chrono::steady_clock::now() >= query._deadline;
 }
 
-int ReadQuery::execute(const std::string &sql, size_t budget, Renderer render)
+int ReadQuery::execute(const std::string &sql, size_t budget, Renderer render, const Bindings &values)
 {
     auto start = std::chrono::steady_clock::now();
     _execution = {};
     _insert.reset();
     _action = 0;
-    int code = run(sql, budget, render);
+    int code = run(sql, budget, render, values);
     _execution.code = code & 255;
     if (code != SQLITE_OK && (!_execution.engine || code == SQLITE_AUTH ||
         code == SQLITE_READONLY || code == SQLITE_TOOBIG))
@@ -352,13 +356,108 @@ void ReadQuery::captureError(int code)
     sqlite3_snprintf(_execution.message.size(), _execution.message.data(), "%s", message);
 }
 
-int ReadQuery::run(const std::string &sql, size_t budget, const Renderer &render)
+namespace
+{
+// SQLite reports the highest slot, which alone cannot distinguish holes.
+int parameters(std::string_view raw, sqlite3_stmt *stmt, const ReadQuery::Bindings &values)
+{
+    auto mask = ReadQuery::normalizeSql(raw, ReadQuery::Spelling::ParameterMask);
+    std::array<std::string_view, 16> names{};
+    std::array<bool, 16> used{};
+    unsigned high = 0;
+    auto letter = [](char c) { return (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || c == '_'; };
+    auto digit = [](char c) { return c >= '0' && c <= '9'; };
+    std::string_view text(mask);
+    while (!text.empty())
+    {
+        char c = text.front();
+        auto start = text;
+        text.remove_prefix(1);
+        if (letter(c))
+        {
+            while (!text.empty() && (letter(text.front()) || digit(text.front()) || text.front() == '$'))
+                text.remove_prefix(1);
+            continue;
+        }
+        if (c == '@' || c == '$' || c == '#')
+            return SQLITE_RANGE;
+        if (c != '?' && c != ':')
+            continue;
+        unsigned index = high+1;
+        if (c == ':')
+        {
+            if (text.empty() || !letter(text.front()))
+                return SQLITE_RANGE;
+            while (!text.empty() && (letter(text.front()) || digit(text.front())))
+                text.remove_prefix(1);
+            if (text.starts_with('$') || text.starts_with(':') || text.starts_with('('))
+                return SQLITE_RANGE;
+            auto name = start.substr(0,start.size()-text.size());
+            for (unsigned i = 0; i < high; ++i)
+                if (names[i] == name)
+                    index = i+1;
+        }
+        else if (!text.empty() && digit(text.front()))
+        {
+            index = 0;
+            while (!text.empty() && digit(text.front()))
+            {
+                index = index*10 + text.front()-'0';
+                if (index > 16)
+                    return SQLITE_RANGE;
+                text.remove_prefix(1);
+            }
+        }
+        if (!index || index > 16)
+            return SQLITE_RANGE;
+        high = std::max(high,index);
+        used[index-1] = true;
+        if (names[index-1].empty() && start.size()-text.size() > 1)
+            names[index-1] = start.substr(0,start.size()-text.size());
+    }
+    if (!stmt)
+        return SQLITE_OK;
+    if (high != values.size() || sqlite3_bind_parameter_count(stmt) != static_cast<int>(high))
+        return SQLITE_RANGE;
+    for (unsigned i = 0; i < high; ++i)
+    {
+        const char *name = sqlite3_bind_parameter_name(stmt,i+1);
+        if (!used[i] || values[i].size() < 3 || names[i] != (name ? name : "") ||
+            (name && sqlite3_bind_parameter_index(stmt,name) != static_cast<int>(i+1)))
+            return SQLITE_RANGE;
+    }
+    return SQLITE_OK;
+}
+
+int bindStatement(sqlite3_stmt *stmt, const ReadQuery::Bindings &values)
+{
+    int rc = SQLITE_OK;
+    for (size_t i = 0; rc == SQLITE_OK && i < values.size(); ++i)
+    {
+        const auto &cell = values[i];
+        rc = cell[0] == 'B' ? sqlite3_bind_blob(stmt,i+1,cell.data()+3,cell.size()-3,SQLITE_TRANSIENT)
+                            : Persistence::bindValue(stmt,i+1,cell);
+    }
+    return rc;
+}
+}
+
+int ReadQuery::run(const std::string &sql, size_t budget, const Renderer &render, const Bindings &values)
 {
     if (_reload)
     {
         if (sql.size() > 4096 || sql.find('\0') != sql.npos)
             return SQLITE_TOOBIG;
         _execution.sql = normalizeSql(sql);
+    }
+    size_t charge = values.size()*ResultSnapshot::bindCharge;
+    if (_binding)
+    {
+        if (parameters(sql,nullptr,values) != SQLITE_OK)
+            return SQLITE_RANGE;
+        if (budget < charge)
+            return SQLITE_TOOBIG;
+        budget -= charge;
     }
     std::string_view input(_reload ? _execution.sql : sql);
     auto verb = word(input);
@@ -391,7 +490,7 @@ int ReadQuery::run(const std::string &sql, size_t budget, const Renderer &render
     constexpr unsigned flags = SQLITE_PREPARE_NO_VTAB;
     int code = sqlite3_prepare_v3(_connection, sql.c_str(), -1, flags, &statement, &tail);
     captureError(code);
-    if (code == SQLITE_OK && (!statement || sqlite3_bind_parameter_count(statement) ||
+    if (code == SQLITE_OK && (!statement || (!_binding && sqlite3_bind_parameter_count(statement)) ||
         (_action ? sqlite3_column_count(statement) != 0 :
                    !sqlite3_stmt_readonly(statement) || !sqlite3_column_count(statement))))
         code = SQLITE_AUTH;
@@ -408,8 +507,12 @@ int ReadQuery::run(const std::string &sql, size_t budget, const Renderer &render
         }
         sqlite3_finalize(extra);
     }
+    if (code == SQLITE_OK && _binding)
+        code = parameters(sqlite3_sql(statement),statement,values);
     if (code == SQLITE_OK && !_action && _result && !_result->edits.empty())
         code = SQLITE_BUSY;
+    if (code == SQLITE_OK && _action && _binding)
+        code = bindStatement(statement,values);
     if (code != SQLITE_OK || _action)
     {
         if (code == SQLITE_OK)
@@ -438,10 +541,25 @@ int ReadQuery::run(const std::string &sql, size_t budget, const Renderer &render
         _internal = false;
         if (keyed)
         {
+            if (_binding)
+            {
+                code = parameters(sqlite3_sql(keyed),keyed,values);
+                for (size_t i = 1; code == SQLITE_OK && i <= values.size(); ++i)
+                {
+                    const char *before = sqlite3_bind_parameter_name(statement,i);
+                    const char *after = sqlite3_bind_parameter_name(keyed,i);
+                    if (std::string_view(before ? before : "") != (after ? after : ""))
+                        code = SQLITE_RANGE;
+                }
+            }
             sqlite3_finalize(statement);
             statement = keyed;
         }
     }
+    if (_binding && code == SQLITE_OK)
+        code = bindStatement(statement,values);
+    if (code == SQLITE_OK && charge > budget)
+        code = SQLITE_TOOBIG;
     ByteBuffer row, first, scratch;
     // The first step can reprepare on schema change, even for an empty result.
     if (code == SQLITE_OK)
@@ -509,9 +627,10 @@ int ReadQuery::run(const std::string &sql, size_t budget, const Renderer &render
     }
     if (_reload || !candidate->sources.empty())
     {
-        if (sql.size()+candidate->metadataBytes+candidate->used > budget)
+        if (charge+sql.size()+candidate->metadataBytes+candidate->used > budget)
             return SQLITE_TOOBIG;
-        candidate->metadataBytes += sql.size();
+        candidate->metadataBytes += sql.size()+charge;
+        candidate->originBindings = values;
         candidate->originSql = sql;
     }
     _position = candidate->count ? 1 : 0;

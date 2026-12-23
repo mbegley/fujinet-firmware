@@ -43,7 +43,7 @@ struct Resources
     std::string_view handler;
     bool editing = false, saving = false;
     size_t editBytes = 0;
-    bool reload = false;
+    bool reload = false, binding = false;
 };
 Error discover(uint8_t category, uint8_t property, std::string_view suffix, Resources resources, ByteBuffer &out);
 Diagnostic local(uint8_t native);

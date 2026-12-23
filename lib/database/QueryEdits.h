@@ -9,6 +9,7 @@ public:
     enum class Result { Pending, Changed, Unchanged, Invalid, Limit, Storage };
     static constexpr size_t maxInput = 4*4096+2;
     static constexpr size_t scratch = 128*1024;
+    static Result decode(std::string_view input, uint8_t tag, ByteBuffer &out, bool editing);
     bool active() const { return !_order.empty(); }
     size_t remaining() const { return _order.size()-_values.size(); }
     void clear() { *this = {}; }

@@ -14,7 +14,8 @@ public:
     using Frame = std::array<uint8_t, 256>;
     using Token = std::array<uint8_t, 8>;
     enum class Operation : uint8_t { Start = 1, Open, Close, Execute, Position = 7, Append = 8, Abandon, OpenConfirmed, ValuePart, Value, OpenSave, OpenReload,
-                                     Field = 65, Name, Fields, List, Meta, Config, Guard, Edit = 75, EditFields, Revert, Save, SaveAll, Reload };
+                                     OpenBind, BindPart, BindFinal, ClearBinds,
+                                     Field = 65, Name, Fields, List, Meta, Config, Guard, Bind = 74, Edit, EditFields, Revert, Save, SaveAll, Reload };
     struct Header
     {
         uint8_t major = 2, minor = 0, slot = 0;
@@ -48,7 +49,7 @@ public:
 
 private:
     enum class Error : uint8_t { None, Request, SQL, Missing, Limit, Cancelled, Storage,
-                                 Busy, Dirty, Conflict, Permission, Position, Unsupported, Stale, Full, CatalogSyntax, Spool, InvalidValue, Validation };
+                                 Busy, Dirty, Conflict, Permission, Position, Unsupported, Stale, Full, CatalogSyntax, Spool, InvalidValue, Validation, Parameter, BindValue };
     struct Status
     {
         Header header;
@@ -74,6 +75,10 @@ private:
         bool confirmedClient = false, diagnostics = false, errorsOnly = false;
         bool reload = false, saving = false, acceptedSave = false, discovery = false, editing = false, poisoned = false;
         QueryEdits edit;
+        bool binding = false;
+        uint8_t bindIndex = 0, bindType = 0;
+        ReadQuery::Bindings values;
+        static constexpr size_t staging = 32 * 1024;
         // Two execution histories, replay copy, proof scratch and two escaped replies.
         static constexpr size_t provenance = 40 * 1024;
         size_t extraCharge() const;
@@ -104,6 +109,7 @@ private:
     Error inspect(Channel &channel, std::string_view body);
     Error select(Channel &channel, std::string_view body);
     Error execute(Channel &channel, const std::string &sql, size_t budget);
+    Error bindCommand(Channel &channel, std::string_view body, size_t budget);
     Error perform(Channel &channel, size_t budget);
     Error open(Channel &channel, std::string_view name);
     Error editCommand(Channel &channel, std::string_view body, size_t budget);

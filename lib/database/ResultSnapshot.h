@@ -34,6 +34,9 @@ public:
     int schemaVersion = -1;
     unsigned hidden = 0;
     std::vector<int64_t> links;
+    using Bindings = std::vector<ByteBuffer>;
+    static constexpr size_t bindCharge = 4608;
+    Bindings originBindings;
     std::string originSql;
     std::array<unsigned, 16> owner{};
     std::vector<std::string> fields;

@@ -602,7 +602,7 @@ TEST_CASE("Eight independent Q slots share admission, expiry and a reset fence")
     start();
     complete(8);
     std::copy_n(reply.begin()+4, 8, header.session.begin());
-    queue(0, Op::OpenReload, 1, std::string_view("\xc2\0books",7));
+    queue(0, Op::OpenBind, 1, std::string_view("\xc2\0books",7));
     for (int i = 1; i < 8; ++i)
         queue(i, Op::Open, 1, "\002BoOkS");
     for (int i = 0; i < 8; ++i)
@@ -718,6 +718,25 @@ TEST_CASE("Eight independent Q slots share admission, expiry and a reset fence")
     CHECK(reply[38] == 155);
     REQUIRE(protocol.read('Y', 6*4096, reply, size).is_success());
     CHECK(reply == selected);
+    // Keep both large snapshots charged while competing for the staging reserve.
+    queue(0, Op::Bind, 5, "\1\1");
+    complete(0);
+    queue(0, Op::BindFinal, 6, "7");
+    complete(0);
+    queue(2, Op::Execute, 4, "SELECT printf('%04000d',id) FROM books LIMIT 18");
+    complete(2);
+    queue(0, Op::Bind, 7, "\x10\x03");
+    complete(0, 4);
+    queue(0, Op::Execute, 8, "SELECT ?");
+    complete(0);
+    REQUIRE(protocol.read('Y', 0, reply, size).is_success());
+    CHECK(reply[32] == '7');
+    queue(0, Op::Bind, 9, "\x10\x03");
+    complete(0);
+    queue(0, Op::Abandon, 10, "");
+    complete(0);
+    queue(0, Op::Guard, 11, "");
+    complete(0);
     auto late = queue(6, Op::Position, 6, std::string_view("\3\0\0\0", 4));
     queue(7, Op::Close, 4, "");
     protocol.process(0);
@@ -1193,6 +1212,102 @@ TEST_CASE("Fresh read rebuilds metadata, schema proof and membership before publ
     CHECK(row(1) == "1");
 }
 
+TEST_CASE("Q parameter markers agree with SQLite and bound snapshots own their values")
+{
+    Fixture fixture;
+    fixture.create("CREATE TABLE t(id INTEGER PRIMARY KEY,v TEXT);INSERT INTO t VALUES(1,'one'),(2,'two');"
+                   "CREATE TABLE a(id INTEGER PRIMARY KEY,k INTEGER);INSERT INTO a VALUES(3,2)");
+    ReadQuery q;
+    q.enableBinding(true);
+    q.enableReload(true);
+    q.enableSave(true);
+    REQUIRE(q.open(fixture.path,ReadQuery::Access::Disposable) == SQLITE_OK);
+    auto csv = [](const auto &typed, auto &row) { return QueryText::render(typed,row,{},false); };
+    auto cell = [](char tag, std::string_view input) {
+        ByteBuffer out;
+        REQUIRE(QueryEdits::decode(input,tag,out,false) == QueryEdits::Result::Pending);
+        return out;
+    };
+    auto number = [&](int n) { return cell('I',std::to_string(n)); };
+    auto run = [&](std::string sql, ReadQuery::Bindings values, int expected = SQLITE_OK) {
+        INFO(sql);
+        REQUIRE(q.execute(sql,1024*1024,csv,values) == expected);
+        auto bytes = q.takeRow();
+        if (!bytes.empty())
+            bytes.pop_back();
+        return std::string(bytes.begin(),bytes.end());
+    };
+    auto reload = [&] { return run(q.result()->originSql,q.result()->originBindings); };
+    auto one = number(1), two = number(2);
+    CHECK(run("SELECT ?,?1,:b,?2,:b,?03,?1",{one,two,number(3)}) == "1,1,2,2,2,3,1");
+    CHECK(run("SELECT ?2,?1,:X,:x",{one,two,one,two}) == "2,1,1,2");
+    CHECK(run("SELECT '?4''@bad' AS [?$],? AS `?5`,x'3F' AS \"?1\" /* ? */ -- :unused",{two}) ==
+          "?4'@bad,2,\\B3F");
+    for (auto sql : {"SELECT ?", "SELECT ?0", "SELECT ?17", "SELECT ?99999999999", "SELECT :1",
+                     "SELECT :a$b","SELECT :abc::def","SELECT @a","SELECT $x","SELECT #1"})
+        run(sql,{},SQLITE_RANGE);
+    run("SELECT ?2",{one,two},SQLITE_RANGE);
+    run("SELECT ?1,?2",{{},two},SQLITE_RANGE);
+    run("SELECT 1",{one},SQLITE_RANGE);
+    run("SELECT ?",{one,two},SQLITE_RANGE);
+    std::string markers = "SELECT ";
+    ReadQuery::Bindings all;
+    for (int n = 1; n <= 16; ++n)
+    {
+        if (n > 1)
+            markers += "+";
+        markers += "?"+std::to_string(n);
+        all.push_back(number(n));
+    }
+    CHECK(run(markers,all) == "136");
+    run("SELECT ?; DELETE FROM t",{one},SQLITE_AUTH);
+    run("SELECT load_extension(?)",{one},SQLITE_ERROR);
+    CHECK(run("SELECT ?,?",{cell('I',"-9223372036854775808"),cell('I',"9223372036854775807")}) ==
+          "-9223372036854775808,9223372036854775807");
+    for (auto bad : {"9223372036854775808","-9223372036854775809","1.0","1x","+-1",""})
+    {
+        ByteBuffer output;
+        CHECK(QueryEdits::decode(bad,'I',output,false) == QueryEdits::Result::Invalid);
+    }
+    for (auto bad : {"inf","NaN","1e999","1x","1e-999"})
+    {
+        ByteBuffer output;
+        CHECK(QueryEdits::decode(bad,'F',output,false) == QueryEdits::Result::Invalid);
+    }
+    CHECK(run("SELECT hex(?1),typeof(?2),typeof(?3),typeof(?4),typeof(?5)",
+              {cell('T',"\\xC3\\xA9\\x00\\t\\n\\r\\\\"),cell('T',""),{'B',0,0},{'N',0,0},cell('F',"19.95")}) ==
+          "C3A900090A0D5C,text,blob,null,real");
+    CHECK(reload() == "C3A900090A0D5C,text,blob,null,real");
+    CHECK(run("SELECT ?,?,?",{cell('T',"null"),cell('T',"\\\\N"),cell('T',"1984")}) == "null,\\\\N,1984");
+    std::string attack = "O'Connor'); DELETE FROM t -- /* */";
+    CHECK(run("SELECT ?",{cell('T',attack)}) == attack);
+    CHECK(q.execution().sql == "SELECT ?");
+    CHECK(run("SELECT count(*) FROM t",{}) == "2");
+    CHECK(run("SELECT v FROM t WHERE id=?1",{two}) == "two");
+    REQUIRE(q.result()->sources.size() == 1);
+    CHECK(q.result()->sources[0].keys[0] == 2);
+    run("UPDATE t SET v=?1 WHERE id=?2",{cell('T',"changed"),two});
+    CHECK(reload() == "changed");
+    CHECK(run("SELECT t.v FROM t JOIN a ON t.id=a.k WHERE a.id=:id",{number(3)}) == "changed");
+    REQUIRE(q.result()->sources.size() == 2);
+    CHECK(q.result()->sources[0].keys[0] == 2);
+    CHECK(q.result()->sources[1].keys[0] == 3);
+    CHECK(run("SELECT v FROM t ORDER BY id LIMIT ? OFFSET ?",{one,one}) == "changed");
+    CHECK(run("SELECT v FROM t WHERE id=?",{number(9)}) == "");
+    CHECK(q.result()->count == 0);
+    run("INSERT INTO t VALUES(?,?)",{number(9),cell('T',"nine")});
+    CHECK(reload() == "nine");
+    run("DELETE FROM t WHERE id=?",{number(9)});
+    CHECK(reload() == "");
+    auto old = q.result();
+    CHECK(q.execute("SELECT ?",1,csv,{one}) == SQLITE_TOOBIG);
+    CHECK(q.result() == old);
+    run("DROP TABLE t",{});
+    run(old->originSql,old->originBindings,SQLITE_ERROR);
+    CHECK(q.result() == old);
+    CHECK(old->originBindings[0] == number(9));
+}
+
 TEST_CASE("Confirmed SQL survives lost responses without re-executing mutations")
 {
     namespace fs = std::filesystem;
@@ -1292,6 +1407,93 @@ TEST_CASE("Confirmed SQL survives lost responses without re-executing mutations"
         return bytes;
     };
     protocol.configure({true, true, true});
+    {
+        start();
+        open(0,Op::OpenBind,std::string_view("\xc0\0books",7));
+        auto bind = [&](std::string_view text) {
+            run(packet(0,Op::Bind,"\1\1"));
+            CHECK((reply[32] & 16) == 0);
+            run(packet(0,Op::BindFinal,text));
+            CHECK((reply[32] & 16) != 0);
+        };
+        run(packet(0,Op::Bind,"\1\3"));
+        std::string encoded;
+        for (unsigned i = 0; i < 4096; ++i)
+            encoded += "\\x61";
+        for (size_t pos = 0; pos < encoded.size(); pos += 224)
+        {
+            auto part = std::string_view(encoded).substr(pos,224);
+            run(packet(0,pos+part.size() == encoded.size() ? Op::BindFinal : Op::BindPart,part,pos));
+        }
+        sql("SELECT length(?1)");
+        REQUIRE(protocol.read('Y',0,reply,length).is_success());
+        CHECK(std::string_view(reinterpret_cast<const char *>(reply.data()+32),4) == "4096");
+        run(packet(0,Op::Bind,"\1\4"));
+        run(packet(0,Op::BindFinal,std::string_view("\1\0\0\0",4)),20);
+        run(packet(0,Op::Abandon,""));
+        run(packet(0,Op::Bind,"\1\4"));
+        run(packet(0,Op::BindFinal,std::string_view("\0\0\0\0X",5)),20);
+        run(packet(0,Op::Abandon,""));
+        run(packet(0,Op::Bind,"\1\4"));
+        run(packet(0,Op::BindPart,std::string_view("\1\x10\0\0",4)),20);
+        run(packet(0,Op::Abandon,""));
+        run(packet(0,Op::Bind,std::string_view("\1\0",2)));
+        sql("SELECT typeof(?)");
+        REQUIRE(protocol.read('Y',0,reply,length).is_success());
+        CHECK(std::string_view(reinterpret_cast<const char *>(reply.data()+32),4) == "null");
+        bind("1");
+        run(packet(0,Op::Bind,"\1\3"));
+        run(packet(0,Op::BindPart,"ab"));
+        protocol.expire();
+        protocol.clearExpired();
+        open(0,Op::OpenBind,std::string_view("\xc0\0books",7));
+        sql("SELECT ?",19);
+        bind("1");
+        run(packet(0,Op::Bind,"\1\1"));
+        run(packet(0,Op::BindPart,"2"));
+        run(packet(0,Op::BindFinal,"3",2),20);
+        run(packet(0,Op::ClearBinds,""),7);
+        run(packet(0,Op::Abandon,""));
+        sql("SELECT ?3",19);
+        CHECK(reply[60] == 0);
+        sql("UPDATE t SET v=v+?");
+        CHECK(value() == 6);
+        sql("UPDATE t SET v=v+?",19);
+        CHECK(value() == 6);
+        bind("1");
+        sql("INSERT INTO t VALUES(?,7)",2);
+        CHECK(reply[60] == 2);
+        sql("SELECT ?",19);
+        bind("1");
+        sql("SELECT ? FROM missing",2);
+        CHECK(reply[60] == 2);
+        sql("SELECT ?",19);
+        run(packet(0,Op::Bind,"\1\4"));
+        run(packet(0,Op::BindPart,std::string_view("\2\0",2)));
+        run(packet(0,Op::BindFinal,std::string_view("\0\0\0\xff",4),2));
+        sql("SELECT hex(?)");
+        REQUIRE(protocol.read('Y',0,reply,length).is_success());
+        CHECK(std::string_view(reinterpret_cast<const char *>(reply.data()+32),4) == "00FF");
+        sql("UPDATE t SET v=5");
+        open(1,Op::OpenReload,std::string_view("\xc2\0books",7));
+        run(packet(1,Op::Bind,"\1\1"),12);
+        open(2,Op::OpenBind,std::string_view("\xc2\0@system",9));
+        run(packet(2,Op::Bind,"\1\1"),12);
+        open(3,Op::OpenBind,std::string_view("\xc2\0@errors",9));
+        run(packet(3,Op::Bind,"\1\1"),12);
+        open(4,Op::OpenBind,std::string_view("\xc2\0@catalog",10));
+        run(packet(4,Op::Bind,"\1\1"),12);
+        open(5,Op::OpenBind,std::string_view("\xc2\0books",7));
+        run(packet(5,Op::Bind,"\1\1"));
+        run(packet(5,Op::BindFinal,"1"));
+        run(packet(5,Op::Execute,"DELETE FROM t WHERE id=?"),10);
+        CHECK(reply[60] == 0);
+        run(packet(5,Op::Execute,"SELECT ?"));
+        bind("1");
+        start();
+        open(0,Op::OpenBind,std::string_view("\xc0\0books",7));
+        sql("SELECT ?",19);
+    }
     {
         start();
         open(0,Op::OpenReload,std::string_view("\xc0\0books",7));

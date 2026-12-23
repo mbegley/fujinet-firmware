@@ -10,6 +10,7 @@
 class ReadQuery
 {
 public:
+    using Bindings = ResultSnapshot::Bindings;
     using Renderer = std::function<int(const ByteBuffer &, ByteBuffer &)>;
     ~ReadQuery();
     enum class Access { ReadOnly, Disposable };
@@ -38,12 +39,13 @@ public:
     void restoreExecution(const Execution &previous) { _execution = previous; }
     const Execution &execution() const { return _execution; }
     void close();
-    enum class Spelling { Compact, SourceMask };
+    enum class Spelling { Compact, SourceMask, ParameterMask };
     static std::string normalizeSql(std::string_view input, Spelling spelling = Spelling::Compact);
+    void enableBinding(bool enabled) { _binding = enabled; }
     void enableReload(bool enabled) { _reload = enabled; }
     void enableSave(bool enabled) { _save = enabled; }
     int save(uint16_t position, size_t budget, const Renderer &render, bool &changed);
-    int execute(const std::string &sql, size_t budget, Renderer render);
+    int execute(const std::string &sql, size_t budget, Renderer render, const Bindings &values = {});
     ResultSnapshot *result() { return _result.get(); }
     void replaceRow(ByteBuffer row) { _row = std::move(row); }
     const ResultSnapshot *result() const { return _result.get(); }
@@ -54,14 +56,14 @@ public:
     size_t bytes() const { return _result ? _result->used + _result->metadataBytes : 0; }
 
 private:
-    bool _reload = false, _save = false, _internal = false, _persisting = false;
+    bool _binding = false, _reload = false, _save = false, _internal = false, _persisting = false;
     Execution _execution;
     Access _access = Access::ReadOnly;
     int _action = 0;
     std::optional<int64_t> _insert;
     static int authorize(void *, int, const char *, const char *, const char *, const char *);
     void captureError(int code);
-    int run(const std::string &, size_t, const Renderer &);
+    int run(const std::string &, size_t, const Renderer &, const Bindings &);
     static int progress(void *context);
     sqlite3 *_connection = nullptr;
     std::unique_ptr<ResultSnapshot> _result;

@@ -461,6 +461,7 @@ Error discover(uint8_t category, uint8_t property, std::string_view suffix, Reso
         case 13: return !r.editing ? Error::Unsupported : r.system ? unknown() : number(r.editBytes);
         case 14: return r.system ? unknown() : scalar(out, "FILE");
         case 15: case 16: return number(4096);
+        case 17: return r.binding ? number(16) : Error::Unsupported;
         case 18: return number(2 * 1024 * 1024);
         case 19: return number(r.used);
         case 21: return number(r.saving ? 32 : 1);
@@ -474,7 +475,10 @@ Error discover(uint8_t category, uint8_t property, std::string_view suffix, Reso
     std::span<const unsigned> supported = r.editing ? std::span<const unsigned>(editing) : std::span<const unsigned>(features);
     constexpr unsigned saves[] = {0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,20,21,22,23,24,25,26,27,28,29,30,44,45,47};
     constexpr unsigned reloads[] = {0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,20,21,22,23,24,25,26,27,28,29,30,31,44,45,47};
-    if (r.reload)
+    constexpr unsigned bindings[] = {0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,20,21,22,23,24,25,26,27,28,29,30,31,32,33,34,44,45,47};
+    if (r.binding)
+        supported = bindings;
+    else if (r.reload)
         supported = reloads;
     else if (r.saving)
         supported = saves;
