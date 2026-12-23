@@ -7,6 +7,18 @@
 
 namespace
 {
+using Op = QueryProtocol::Operation;
+
+bool opening(Op op)
+{
+    return op == Op::Open || op == Op::OpenConfirmed || op == Op::OpenSave;
+}
+
+bool saving(Op op)
+{
+    return op == Op::Save || op == Op::SaveAll;
+}
+
 QueryProtocol::Token freshToken()
 {
     QueryProtocol::Token token;
@@ -92,7 +104,7 @@ void QueryProtocol::Channel::clear()
 {
     query.close();
     edit.clear();
-    editing = poisoned = false;
+    saving = editing = poisoned = false;
     config = 2;
     sqlState = sqlOutcome = 0;
     confirmedClient = diagnostics = errorsOnly = discovery = false;
@@ -140,7 +152,7 @@ success_is_true QueryProtocol::receive(Bytes data)
         channel.touch();
         RETURN_SUCCESS_AS_TRUE();
     }
-    if (channel.busy || channel.unconfirmed)
+    if (channel.busy || channel.unconfirmed || (channel.open && saving(channel.request.operation) && channel.status.outcome == 4))
         RETURN_ERROR_AS_FALSE();
     if (start)
     {
@@ -152,7 +164,7 @@ success_is_true QueryProtocol::receive(Bytes data)
     {
         if (header.session != _session || _session == Token{} || !header.sequence || !header.generation)
             RETURN_ERROR_AS_FALSE();
-        if (header.operation == Operation::Open || header.operation == Operation::OpenConfirmed)
+        if (opening(header.operation))
         {
             if (channel.open || header.generation != channel.request.generation + 1 || header.sequence != 1)
                 RETURN_ERROR_AS_FALSE();
@@ -196,7 +208,8 @@ success_is_true QueryProtocol::read(char command, uint16_t aux, Frame &frame, si
         std::copy(_challenge.begin(), _challenge.end(), frame.begin()+4);
         frame[12] = 255;
         frame[13] = 255;
-        frame[14] = 31;
+        frame[14] = 255;
+        frame[15] = 1;
         frame[20] = control;
         u16le_t maximum{};
         maximum = frame.size();
@@ -320,7 +333,7 @@ QueryProtocol::Error QueryProtocol::open(Channel &channel, std::string_view name
     }
     auto access = ReadQuery::Access::ReadOnly;
     if (_access == ReadQuery::Access::Disposable && canonical == "books" &&
-        channel.request.operation == Operation::OpenConfirmed && !(channel.config & 2))
+        channel.confirmedClient && !(channel.config & 2))
     {
         std::filesystem::path file(*path);
         std::error_code error;
@@ -368,17 +381,64 @@ QueryProtocol::Error QueryProtocol::perform(Channel &channel, size_t budget)
         channel.completed.echo = channel.request.session;
         channel.completed.header.session = freshToken();
         return Error::None;
+    case Operation::OpenSave:
     case Operation::OpenConfirmed:
     case Operation::Open:
-        channel.confirmedClient = channel.request.operation == Operation::OpenConfirmed;
+        channel.saving = op == Operation::OpenSave;
+        channel.confirmedClient = channel.saving || op == Operation::OpenConfirmed;
         channel.diagnostics = channel.confirmedClient && body.size() > 1 && !body[1];
         channel.discovery = channel.diagnostics && (body.front() & 128);
         channel.editing = channel.discovery && (body.front() & 64);
+        if (channel.saving && !channel.editing)
+            return Error::Request;
+        channel.query.enableSave(channel.saving);
         if (body.empty() || (static_cast<uint8_t>(body.front()) &
             ~(channel.editing ? 0xf3 : channel.discovery ? 0xb3 : channel.diagnostics ? 0x33 : 0x23)))
             return Error::Unsupported;
         channel.config = body.front() & 63;
         return open(channel, body.substr(channel.diagnostics ? 2 : 1));
+    case Operation::Save:
+    case Operation::SaveAll:
+    {
+        if (!channel.saving || channel.database.starts_with("@"))
+            return Error::Unsupported;
+        if (body.size() != 4)
+            return Error::Request;
+        if (channel.config & 2)
+            return Error::Permission;
+        if (channel.query.transaction() || !channel.prefix.empty())
+            return Error::Busy;
+        u32le_t target{};
+        std::memcpy(&target, body.data(), 4);
+        if (!channel.query.result() || (!target && op == Operation::Save) ||
+            (target && target != channel.query.position()))
+            return Error::Position;
+        channel.acceptedSave = true;
+        bool changed = false;
+        int rc = channel.query.save(op == Operation::Save ? channel.query.position() : 0, budget,
+            [&](const ByteBuffer &typed, ByteBuffer &row) {
+                ByteBuffer full;
+                if (QueryText::render(typed, full, {}, channel.config & 32) != SQLITE_OK)
+                    return SQLITE_TOOBIG;
+                return QueryText::render(typed, row, channel.projection, channel.config & 32);
+            }, changed);
+        if (rc != SQLITE_OK)
+        {
+            if (channel.query.execution().engine)
+                channel.completed.sqlite = rc;
+            if (rc == SQLITE_FULL)
+                return Error::Full;
+            return rc == SQLITE_CONSTRAINT && channel.query.execution().engine ? Error::SQL : Error::Validation;
+        }
+        if (changed && target)
+        {
+            channel.completed.available = 1;
+            channel.publish = Channel::Publication::Ordinary;
+        }
+        else if (changed)
+            channel.query.takeRow();
+        return Error::None;
+    }
     case Operation::Guard:
         if (!channel.editing || channel.database.starts_with("@"))
             return Error::Unsupported;
@@ -488,6 +548,7 @@ void QueryProtocol::process(size_t legacyBytes)
     constexpr size_t pool = 2 * 1024 * 1024;
     constexpr size_t global = ResultSnapshot::quota + pool;
     channel.publish = {};
+    channel.acceptedSave = false;
     auto previous = channel.query.execution();
     auto error = perform(channel, std::min<size_t>({1024 * 1024, pool - std::min(pool, used),
                                                   global - std::min(global, used + legacyBytes)}));
@@ -521,9 +582,24 @@ void QueryProtocol::process(size_t legacyBytes)
     case Error::SQL: issue = {144, "POLICY", "Check statement count, parameters and SQL restrictions."}; break;
     default: issue = QueryText::local(144); break;
     }
-    if (op == Operation::Open || op == Operation::OpenConfirmed)
+    if (opening(op))
         _failedOpen[channel.request.slot] = issue;
-    if (op == Operation::Execute)
+    if (saving(op))
+    {
+        if (!channel.acceptedSave)
+            completed.outcome = 0;
+        else
+        {
+            if (channel.query.execution().uncertain)
+                completed.outcome = 4;
+            channel.sqlOutcome = completed.outcome;
+            channel.execution = channel.request;
+            channel.sqlState = header.flags;
+            channel.sqlCode = completed.sqlite;
+            issue = {};
+        }
+    }
+    else if (op == Operation::Execute)
     {
         const auto &attempt = channel.query.execution();
         if (channel.diagnostics && error != Error::None && error != Error::Storage &&
@@ -607,10 +683,11 @@ void QueryProtocol::deliver()
         return;
     }
     channel.status = channel.completed;
-    channel.unconfirmed = channel.request.operation == Operation::Execute && !(channel.config & 2);
+    channel.unconfirmed = (channel.request.operation == Operation::Execute || saving(channel.request.operation)) &&
+                          !(channel.config & 2);
     if (!channel.status.header.error)
     {
-        if (channel.request.operation == Operation::Open || channel.request.operation == Operation::OpenConfirmed)
+        if (opening(channel.request.operation))
             channel.open = true;
         if (channel.request.operation == Operation::Close)
             channel.open = false;
@@ -774,7 +851,7 @@ QueryProtocol::Error QueryProtocol::inspect(Channel &channel, std::string_view b
     }
 
     QueryText::Cursor cursor{position, delivered, flags, channel.config, channel.sqlState,
-                             channel.database, channel.query.transaction(), channel.sqlOutcome, channel.editing};
+                             channel.database, channel.query.transaction(), channel.sqlOutcome, channel.editing, channel.saving};
     using Issue = QueryText::Error;
     ByteBuffer response;
     Issue resultCode;
@@ -788,7 +865,7 @@ QueryProtocol::Error QueryProtocol::inspect(Channel &channel, std::string_view b
         }
         uint64_t minutes = channel.query.transaction() ? _uploadMinutes : _cleanMinutes;
         resultCode = QueryText::discover(category, property, suffix,
-            {active, used, result ? result->used : 0, minutes*60000, channel.database == "@system", _handler, channel.editing, result ? result->editBytes : 0}, response);
+            {active, used, result ? result->used : 0, minutes*60000, channel.database == "@system", _handler, channel.editing, channel.saving, result ? result->editBytes : 0}, response);
     }
     else if (channel.diagnostics && (category == 4 || category == 5 || category == 9))
     {
@@ -824,7 +901,7 @@ QueryProtocol::Error QueryProtocol::inspect(Channel &channel, std::string_view b
                 issue = {170, "MISSING_DB", "Database unavailable. Check the configured alias."};
         }
         resultCode = QueryText::diagnostics(category, property, suffix, channel.query.execution(),
-                                            channel.sqlOutcome, issue, response);
+                                            channel.sqlOutcome, issue, response, channel.saving);
     }
     else
         resultCode = QueryText::inspect(result, channel.projection, cursor, category, property, suffix, response);

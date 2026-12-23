@@ -2,6 +2,7 @@
 #include <doctest/doctest.h>
 #include "fnDatabase.h"
 #include "DatabaseService.h"
+#include "QuerySave.h"
 #include "QueryText.h"
 #include <algorithm>
 #include <filesystem>
@@ -834,6 +835,215 @@ TEST_CASE("Staged values preserve typed baseline and enforce the edit budget")
     CHECK(result->editBytes == 0);
 }
 
+TEST_CASE("Saved snapshot uses captured identities and reconciles shared fields")
+{
+    Fixture fixture;
+    fixture.create("CREATE TABLE a(id INTEGER PRIMARY KEY,n TEXT,z TEXT);INSERT INTO a VALUES(-1,'A','Z'),(3,'A','K');"
+                   "CREATE TABLE b(id INTEGER PRIMARY KEY,k INTEGER REFERENCES a(id),p INTEGER UNIQUE CHECK(p>0),v);"
+                   "INSERT INTO b VALUES(5,-1,1,NULL),(7,-1,2,NULL);");
+    ReadQuery query;
+    query.enableSave(true);
+    REQUIRE(query.open(fixture.path, ReadQuery::Access::Disposable) == SQLITE_OK);
+    auto csv = [](const auto &typed, auto &row) { return QueryText::render(typed, row, {}, false); };
+    auto sql = [&](std::string text) {
+        INFO(text);
+        REQUIRE(query.execute(text, 1024*1024, csv) == SQLITE_OK);
+    };
+    auto row = [&](int index) {
+        REQUIRE(query.selectRow(index,csv) == SQLITE_OK);
+        auto bytes = query.takeRow();
+        return std::string(bytes.begin(),bytes.end()-1);
+    };
+    auto edit = [&](int index, uint8_t column, std::string_view value) {
+        row(index);
+        QueryEdits stage;
+        QueryProjection target;
+        target.order.push_back(column);
+        stage.begin(index,target);
+        REQUIRE(stage.value(query,value,csv) == QueryEdits::Result::Changed);
+    };
+    auto revert = [&] {
+        QueryEdits stage;
+        stage.revert(query,3,0,csv);
+        REQUIRE(query.result()->edits.empty());
+    };
+    auto save = [&](int count, int expected = SQLITE_OK, int index = 0, size_t budget = 1024*1024) {
+        bool changed = false;
+        INFO(query.execution().code);
+        int rc = query.save(index,budget,csv,changed);
+        REQUIRE(rc == expected);
+        if (rc == SQLITE_OK)
+            CHECK(query.execution().saved == count);
+        else
+            CHECK_FALSE(query.execution().saved.has_value());
+    };
+    for (auto text : {"SELECT DISTINCT n FROM a","SELECT n FROM a GROUP BY n","SELECT count(*) FROM a",
+                      "SELECT n FROM a UNION ALL SELECT n FROM a","SELECT * FROM a x JOIN a y ON x.id=y.id",
+                      "SELECT b.p FROM b LEFT JOIN a ON b.k=a.id","SELECT * FROM (SELECT * FROM b)"})
+    {
+        sql(text);
+        CHECK(query.result()->sources.empty());
+    }
+    sql("SELECT n AS x,n AS y FROM a");
+    CHECK(std::string(QuerySave::reason(*query.result(),0)) == "DUPLICATE");
+    sql("SELECT n AS label FROM a ORDER BY id DESC LIMIT 1 OFFSET 1");
+    REQUIRE(query.result()->sources.size() == 1);
+    CHECK(query.result()->sources[0].keys[0] == -1);
+    edit(1,0,"B");
+    save(1);
+    edit(1,0,"C");
+    revert();
+    CHECK(row(1) == "B");
+    save(0);
+    edit(1,0,"C");
+    edit(1,0,"B");
+    CHECK(query.result()->edits.empty());
+    sql("SELECT * FROM a ORDER BY id");
+    CHECK(row(1) == "-1,B,Z");
+    CHECK(row(2) == "3,A,K");
+    std::string join = "SELECT a.n AS name,b.p,a.z,b.k,b.id,p*2 AS doubled FROM b INNER JOIN a ON b.k=a.id ORDER BY b.id";
+    sql(join);
+    REQUIRE(query.result()->sources.size() == 2);
+    CHECK(query.result()->columns == 6);
+    edit(1,0,"Bob");
+    edit(2,0,"Sue");
+    row(1);
+    save(0,SQLITE_MISMATCH,1);
+    CHECK(query.execution().detected == 1);
+    edit(2,0,"Bob");
+    edit(2,2,"M");
+    row(1);
+    save(1,SQLITE_OK,1);
+    CHECK(row(2) == "Bob,2,M,-1,7,4");
+    CHECK(query.result()->edits.size() == 1);
+    revert();
+    CHECK(row(2) == "Bob,2,Z,-1,7,4");
+    edit(1,0,"R");
+    edit(2,0,"R");
+    save(2);
+    edit(1,3,"3");
+    edit(1,4,"12");
+    edit(2,5,"13");
+    save(0,SQLITE_MISMATCH);
+    CHECK(query.execution().detected == 3);
+    CHECK(query.execution().validated);
+    revert();
+    edit(1,1,"\\T10");
+    edit(2,1,"10");
+    save(0,SQLITE_CONSTRAINT);
+    CHECK(query.execution().extended == SQLITE_CONSTRAINT_UNIQUE);
+    CHECK(query.result()->edits.size() == 2);
+    edit(2,1,"0");
+    save(0,SQLITE_CONSTRAINT);
+    edit(2,1,"11");
+    save(0,SQLITE_TOOBIG,0,134840);
+    save(2);
+    CHECK(row(1) == "R,10,Z,-1,5,2");
+    sql("SELECT p,v FROM b ORDER BY id");
+    CHECK(row(1) == "10,\\N");
+    for (auto input : {"\\I9223372036854775807","\\T123","\\R12.5","\\B","\\B009B","\\Tfoo\\x00bar","\\N"})
+    {
+        edit(1,1,input);
+        auto current = row(1);
+        save(1);
+        sql("SELECT p,v FROM b ORDER BY id");
+        CHECK(row(1) == current);
+    }
+    sql("SELECT k FROM b ORDER BY id");
+    edit(1,0,"99");
+    save(0,SQLITE_CONSTRAINT);
+    CHECK(query.execution().extended == SQLITE_CONSTRAINT_FOREIGNKEY);
+    revert();
+    sql(join);
+    edit(1,0,"Changed");
+    sql("UPDATE b SET k=3 WHERE id=5");
+    save(0,SQLITE_NOTFOUND);
+    revert();
+    sql("SELECT p,v FROM b ORDER BY id");
+    edit(1,0,"12");
+    sql("UPDATE b SET v='other' WHERE id=5");
+    save(0,SQLITE_NOTFOUND);
+    sql("DELETE FROM b WHERE id=5");
+    save(0,SQLITE_NOTFOUND);
+    sql("ALTER TABLE b ADD COLUMN other TEXT");
+    save(0,SQLITE_SCHEMA);
+    revert();
+    CHECK(query.execute("SELECT ?",65536,csv) != SQLITE_OK);
+    sql("SELECT p FROM b");
+    edit(1,0,"15");
+    save(1);
+    CHECK(row(1) == "15");
+}
+
+TEST_CASE("Save bounds validation, rejects trigger effects and rolls back fanout")
+{
+    Fixture fixture;
+    fixture.create("CREATE TABLE parent(id INTEGER PRIMARY KEY,n TEXT UNIQUE);"
+                   "CREATE TABLE t(id INTEGER PRIMARY KEY,k INTEGER REFERENCES parent(id),"
+                   "name TEXT REFERENCES parent(n) ON UPDATE CASCADE);"
+                   "INSERT INTO parent VALUES(1,'x');"
+                   "WITH RECURSIVE seq(x) AS (VALUES(1) UNION ALL SELECT x+1 FROM seq WHERE x<40)"
+                   "INSERT INTO t SELECT x,1,'x' FROM seq;"
+                   "CREATE TRIGGER t_change AFTER UPDATE ON t BEGIN UPDATE parent SET n='z'; END;");
+    ReadQuery q;
+    q.enableSave(true);
+    REQUIRE(q.open(fixture.path, ReadQuery::Access::Disposable) == SQLITE_OK);
+    auto csv = [](const auto &typed, auto &row) { return QueryText::render(typed, row, {}, false); };
+    auto edit = [&](int row, std::string_view value) {
+        REQUIRE(q.selectRow(row,csv) == SQLITE_OK);
+        QueryEdits stage;
+        QueryProjection target;
+        target.order.push_back(0);
+        stage.begin(row,target);
+        REQUIRE(stage.value(q,value,csv) == QueryEdits::Result::Changed);
+    };
+    bool changed = false;
+    REQUIRE(q.execute("SELECT id FROM t",65536,csv) == SQLITE_OK);
+    for (int i=1; i<=40; ++i)
+        edit(i,"99");
+    CHECK(q.save(0,1024*1024,csv,changed) == SQLITE_MISMATCH);
+    auto &summary = q.execution();
+    CHECK(summary.detected == 40);
+    CHECK(summary.details.size() == 32);
+    CHECK(summary.validated);
+    CHECK(summary.truncated);
+    ByteBuffer out;
+    using Error = QueryText::Error;
+    REQUIRE(QueryText::diagnostics(5,10,"d=2,i=32",summary,2,{},out,true) == Error::None);
+    CHECK(std::string(out.begin(),out.end()).starts_with("32,1,PRIMARY_KEY,"));
+    CHECK(QueryText::diagnostics(5,10,"d=2,i=33",summary,2,{},out,true) == Error::Position);
+    QueryEdits undo;
+    undo.revert(q,3,0,csv);
+    REQUIRE(q.execute("SELECT name FROM t",65536,csv) == SQLITE_OK);
+    edit(1,"\\N");
+    CHECK(q.save(0,1024*1024,csv,changed) != SQLITE_OK);
+    undo.revert(q,3,0,csv);
+    REQUIRE(q.execute("SELECT n FROM parent",65536,csv) == SQLITE_OK);
+    edit(1,"y");
+    CHECK(q.save(0,1024*1024,csv,changed) != SQLITE_OK);
+    undo.revert(q,3,0,csv);
+    REQUIRE(q.execute("UPDATE t SET name=NULL",65536,csv) != SQLITE_OK);
+    q.close();
+    sqlite3 *db = nullptr;
+    REQUIRE(sqlite3_open(fixture.path.c_str(), &db) == SQLITE_OK);
+    REQUIRE(sqlite3_exec(db,"DROP TRIGGER t_change; UPDATE t SET name=NULL",nullptr,nullptr,nullptr) == SQLITE_OK);
+    sqlite3_close(db);
+    REQUIRE(q.open(fixture.path, ReadQuery::Access::Disposable) == SQLITE_OK);
+    REQUIRE(q.execute("SELECT p.n FROM parent p JOIN t ON p.id=t.k",65536,csv) == SQLITE_OK);
+    edit(1,std::string(4096,'z'));
+    auto used = q.bytes();
+    CHECK(q.save(1,160000,csv,changed) == SQLITE_TOOBIG);
+    CHECK(q.bytes() == used);
+    CHECK(q.result()->edits.size() == 1);
+    REQUIRE(q.save(1,1024*1024,csv,changed) == SQLITE_OK);
+    CHECK(q.bytes() == used+40*4095);
+    CHECK(q.result()->editBytes == 0);
+    REQUIRE(q.selectRow(40,csv) == SQLITE_OK);
+    CHECK(q.takeRow().size() == 4097);
+    q.close();
+    CHECK(q.bytes() == 0);
+}
+
 TEST_CASE("Confirmed SQL survives lost responses without re-executing mutations")
 {
     namespace fs = std::filesystem;
@@ -935,6 +1145,56 @@ TEST_CASE("Confirmed SQL survives lost responses without re-executing mutations"
     protocol.configure({true, true, true});
     {
         start();
+        open(0, Op::OpenSave, std::string_view("\xc0\0books",7));
+        sql("SELECT v FROM t");
+        std::string first("\1\0\0\0\1\0",6);
+        auto current = first.substr(0,4);
+        auto all = std::string(4,0);
+        auto save = [&](Op op, unsigned error = 0) {
+            auto request = packet(0,op,op == Op::Save ? current : all);
+            run(request,error);
+            auto next = packet(0,Op::Guard,"");
+            CHECK(protocol.receive(next).is_error());
+            --seq[0];
+            confirm(request);
+            return request;
+        };
+        save(Op::Save);
+        CHECK(reply[60] == 1);
+        sql("BEGIN");
+        save(Op::SaveAll,7);
+        CHECK(reply[60] == 0);
+        sql("ROLLBACK");
+        run(packet(0,Op::Edit,first));
+        run(packet(0,Op::Value,"9"));
+        auto applied = save(Op::Save);
+        CHECK(value() == 9);
+        CHECK(reply[60] == 1);
+        CHECK(reply[34] == 0);
+        CHECK(protocol.receive(applied).is_success());
+        CHECK_FALSE(protocol.pending());
+        run(packet(0,Op::Edit,first));
+        run(packet(0,Op::Value,"5"));
+        save(Op::SaveAll);
+        CHECK(value() == 5);
+        CHECK(protocol.receive(applied).is_error());
+        sql("SELECT total_changes()");
+        REQUIRE(protocol.read('Y',0,reply,length).is_success());
+        CHECK(reply[32] == '2');
+        CHECK(reply[33] == 155);
+        sql("SELECT id FROM t");
+        run(packet(0,Op::Edit,first));
+        run(packet(0,Op::Value,"2"));
+        save(Op::Save,18);
+        CHECK(reply[60] == 2);
+        open(1,Op::OpenSave,std::string_view("\xc2\0books",7));
+        run(packet(1,Op::SaveAll,all),10);
+        CHECK(reply[60] == 0);
+        start();
+        CHECK(protocol.receive(applied).is_error());
+    }
+    {
+        start();
         open(0, Op::OpenConfirmed, std::string_view("\xc0\0books",7));
         sql("SELECT v FROM t");
         std::string first("\1\0\0\0\1\0",6);
@@ -981,6 +1241,24 @@ TEST_CASE("Confirmed SQL survives lost responses without re-executing mutations"
         CHECK(value() == 5);
     }
     {
+        start();
+        open(0, Op::OpenSave, std::string_view("\xc0\0@catalog",10));
+        sql("CREATE DATABASE savepin");
+        open(1, Op::OpenSave, std::string_view("\xc0\0savepin",9));
+        sql("CREATE TABLE t(id INTEGER PRIMARY KEY,n TEXT)",0,1);
+        sql("INSERT INTO t VALUES(1,'old')",0,1);
+        sql("SELECT n FROM t",0,1);
+        run(packet(1,Op::Edit,std::string("\1\0\0\0\1\0",6)));
+        run(packet(1,Op::Value,"saved"));
+        auto save = packet(1,Op::SaveAll,std::string(4,0));
+        run(save);
+        sql("DROP DATABASE savepin CONFIRM savepin",7);
+        CHECK(protocol.owns("savepin"));
+        start();
+        CHECK_FALSE(protocol.owns("savepin"));
+        CHECK(protocol.receive(save).is_error());
+        open(0, Op::OpenSave, std::string_view("\xc0\0@catalog",10));
+        sql("DROP DATABASE savepin CONFIRM savepin");
         start();
         open(0, Op::OpenConfirmed, std::string_view("\x80\0@CaTalog", 10));
         const auto file = dir/"fuji-mail.db";

@@ -38,3 +38,12 @@ success_is_true ResultSnapshot::readRow(uint16_t position, ByteBuffer &row) cons
         RETURN_ERROR_AS_FALSE();
     RETURN_SUCCESS_AS_TRUE();
 }
+
+void ResultSnapshot::replaceSpool(ResultSnapshot &other) noexcept
+{
+    _rows.swap(other._rows);
+    _offsets.swap(other._offsets);
+    std::swap(used, other.used);
+    edits.swap(other.edits);
+    std::swap(editBytes, other.editBytes);
+}

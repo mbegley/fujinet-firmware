@@ -13,8 +13,8 @@ public:
     using Bytes = std::span<const uint8_t>;
     using Frame = std::array<uint8_t, 256>;
     using Token = std::array<uint8_t, 8>;
-    enum class Operation : uint8_t { Start = 1, Open, Close, Execute, Position = 7, Append = 8, Abandon, OpenConfirmed, ValuePart, Value,
-                                     Field = 65, Name, Fields, List, Meta, Config, Guard, Edit = 75, EditFields, Revert };
+    enum class Operation : uint8_t { Start = 1, Open, Close, Execute, Position = 7, Append = 8, Abandon, OpenConfirmed, ValuePart, Value, OpenSave,
+                                     Field = 65, Name, Fields, List, Meta, Config, Guard, Edit = 75, EditFields, Revert, Save, SaveAll };
     struct Header
     {
         uint8_t major = 2, minor = 0, slot = 0;
@@ -48,7 +48,7 @@ public:
 
 private:
     enum class Error : uint8_t { None, Request, SQL, Missing, Limit, Cancelled, Storage,
-                                 Busy, Dirty, Conflict, Permission, Position, Unsupported, Stale, Full, CatalogSyntax, Spool, InvalidValue };
+                                 Busy, Dirty, Conflict, Permission, Position, Unsupported, Stale, Full, CatalogSyntax, Spool, InvalidValue, Validation };
     struct Status
     {
         Header header;
@@ -72,7 +72,7 @@ private:
         uint8_t config = 2, sqlState = 0, sqlOutcome = 0;
         int sqlCode = 0;
         bool confirmedClient = false, diagnostics = false, errorsOnly = false;
-        bool discovery = false, editing = false, poisoned = false;
+        bool saving = false, acceptedSave = false, discovery = false, editing = false, poisoned = false;
         QueryEdits edit;
         size_t editCharge() const;
         bool dirty() const { return query.result() && !query.result()->edits.empty(); }

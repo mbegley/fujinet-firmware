@@ -31,11 +31,16 @@ public:
         std::vector<int64_t> keys;
     };
     std::vector<Source> sources;
+    int schemaVersion = -1;
+    unsigned hidden = 0;
+    std::vector<int64_t> links;
+    std::string originSql;
     std::array<unsigned, 16> owner{};
     std::vector<std::string> fields;
     std::string name, database;
     uint16_t handle = 0, count = 0, index = 0, columns = 0;
     size_t used = 0;
+    void replaceSpool(ResultSnapshot &other) noexcept;
     success_is_true append(const ByteBuffer &row);
     success_is_true flush();
     success_is_true effective(uint16_t position, ByteBuffer &row) const;

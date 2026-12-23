@@ -13,6 +13,11 @@ public:
     using Renderer = std::function<int(const ByteBuffer &, ByteBuffer &)>;
     ~ReadQuery();
     enum class Access { ReadOnly, Disposable };
+    struct Detail
+    {
+        uint16_t row, column;
+        const char *symbol, *message;
+    };
     struct Execution
     {
         std::optional<int64_t> changes, insertId;
@@ -21,12 +26,19 @@ public:
         std::array<char, 128> message{};
         bool hasResult = false, engine = false, truncated = false;
         bool rejected = false;
+        std::optional<uint16_t> saved;
+        std::vector<Detail> details;
+        unsigned detected = 0;
+        bool validated = false, uncertain = false;
+        void report(unsigned row, unsigned column, const char *symbol, const char *message);
     };
     int open(const std::string &path, Access access = Access::ReadOnly);
     bool transaction() const { return _connection && !sqlite3_get_autocommit(_connection); }
     void restoreExecution(const Execution &previous) { _execution = previous; }
     const Execution &execution() const { return _execution; }
     void close();
+    void enableSave(bool enabled) { _save = enabled; }
+    int save(uint16_t position, size_t budget, const Renderer &render, bool &changed);
     int execute(const std::string &sql, size_t budget, Renderer render);
     ResultSnapshot *result() { return _result.get(); }
     void replaceRow(ByteBuffer row) { _row = std::move(row); }
@@ -38,6 +50,7 @@ public:
     size_t bytes() const { return _result ? _result->used + _result->metadataBytes : 0; }
 
 private:
+    bool _save = false, _internal = false, _persisting = false;
     Execution _execution;
     Access _access = Access::ReadOnly;
     int _action = 0;

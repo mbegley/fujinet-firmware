@@ -59,10 +59,8 @@ private:
     sqlite3_stmt *withKey(sqlite3_stmt *stmt, ResultSnapshot &result, Bytes params);
     void edit(ResultSnapshot &result, uint16_t position, Bytes fields);
     void save(ResultSnapshot &result, uint16_t position);
-    struct Write;
     int saveRows(ResultSnapshot &result, uint16_t position, std::map<uint16_t, ResultSnapshot::Edit> &staged,
                  size_t &bytes, uint16_t &count);
-    int persist(const ResultSnapshot &result, unsigned source, int64_t key, Write &write);
     void describe(const ResultSnapshot &result);
     void fail(Error error, std::string_view message, int code = 0);
     void sqlError(int code);

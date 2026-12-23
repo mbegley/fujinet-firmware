@@ -1,54 +1,82 @@
-#include "ReadQuery.h"
+#include "QuerySave.h"
 #include <algorithm>
 #include <charconv>
 #include <cmath>
 
+int QuerySave::encode(sqlite3_stmt *statement, int idx, ByteBuffer &row)
+{
+    int type = sqlite3_column_type(statement, idx);
+    uint8_t tag = 'N';
+    char number[64];
+    std::string_view bytes;
+    if (type == SQLITE_FLOAT)
+    {
+        tag = 'F';
+        double value = sqlite3_column_double(statement, idx);
+        auto end = std::to_chars(number, number + sizeof(number), value, std::chars_format::general);
+        if (!std::isfinite(value) || end.ec != std::errc{})
+            return SQLITE_MISMATCH;
+        bytes = {number, static_cast<size_t>(end.ptr - number)};
+    }
+    else if (type != SQLITE_NULL)
+    {
+        tag = type == SQLITE_BLOB ? 'B' : type == SQLITE_INTEGER ? 'I' : 'T';
+        const void *data = tag == 'B' ? sqlite3_column_blob(statement, idx)
+                                      : sqlite3_column_text(statement, idx);
+        int size = sqlite3_column_bytes(statement, idx);
+        if (!data && (size || tag != 'B'))
+            return SQLITE_NOMEM;
+        if (size)
+            bytes = {static_cast<const char *>(data), static_cast<size_t>(size)};
+    }
+    if (bytes.size() > 4096 || row.size() + bytes.size() + 3 > ResultSnapshot::maxRow + 3 * sqlite3_column_count(statement))
+        return SQLITE_TOOBIG;
+    u16le_t length{};
+    length = bytes.size();
+    row.push_back(tag);
+    row.insert(row.end(), length.bytes, length.bytes+2);
+    if (!bytes.empty())
+        row.insert(row.end(), bytes.begin(), bytes.end());
+    return SQLITE_OK;
+}
+
 namespace
 {
-// Same tag and u16 length layout as the console. REAL needs round-trip precision.
-int capture(sqlite3_stmt *statement, ByteBuffer &row)
+int capture(sqlite3_stmt *statement, ResultSnapshot &result, ByteBuffer &row)
 {
-    for (int idx = 0; idx < sqlite3_column_count(statement); ++idx)
+    for (unsigned idx = 0; idx < result.columns; ++idx)
     {
-        int type = sqlite3_column_type(statement, idx);
-        uint8_t tag = 'N';
-        char number[64];
-        std::string_view bytes;
-        if (type == SQLITE_FLOAT)
+        int rc = QuerySave::encode(statement, idx, row);
+        if (rc != SQLITE_OK)
+            return rc;
+    }
+    if (row.size() > ResultSnapshot::maxRow+3U*result.columns)
+        return SQLITE_TOOBIG;
+    if (!result.sources.empty())
+    {
+        for (unsigned i = 0; i < result.hidden; ++i)
         {
-            tag = 'F';
-            double value = sqlite3_column_double(statement, idx);
-            auto end = std::to_chars(number, number + sizeof(number), value, std::chars_format::general);
-            if (!std::isfinite(value) || end.ec != std::errc{})
-                return SQLITE_MISMATCH;
-            bytes = {number, static_cast<size_t>(end.ptr - number)};
+            int col = result.columns+i;
+            if (sqlite3_column_type(statement, col) != SQLITE_INTEGER)
+            {
+                std::vector<ResultSnapshot::Source>{}.swap(result.sources);
+                std::vector<int64_t>{}.swap(result.links);
+                std::vector<std::string>{}.swap(result.fields);
+                break;
+            }
+            auto value = sqlite3_column_int64(statement, col);
+            if (i < result.sources.size())
+                result.sources[i].keys.push_back(value);
+            else
+                result.links.push_back(value);
         }
-        else if (type != SQLITE_NULL)
-        {
-            tag = type == SQLITE_BLOB ? 'B' : type == SQLITE_INTEGER ? 'I' : 'T';
-            const void *data = tag == 'B' ? sqlite3_column_blob(statement, idx)
-                                          : sqlite3_column_text(statement, idx);
-            int size = sqlite3_column_bytes(statement, idx);
-            if (!data && (size || tag != 'B'))
-                return SQLITE_NOMEM;
-            if (size)
-                bytes = {static_cast<const char *>(data), static_cast<size_t>(size)};
-        }
-        if (bytes.size() > 4096 || row.size() + bytes.size() + 3 > ResultSnapshot::maxRow + 3 * sqlite3_column_count(statement))
-            return SQLITE_TOOBIG;
-        u16le_t length{};
-        length = bytes.size();
-        row.push_back(tag);
-        row.insert(row.end(), length.bytes, length.bytes+2);
-        if (!bytes.empty())
-            row.insert(row.end(), bytes.begin(), bytes.end());
     }
     return SQLITE_OK;
 }
 
 int describe(sqlite3_stmt *statement, ResultSnapshot &snapshot, size_t budget)
 {
-    snapshot.columns = sqlite3_column_count(statement);
+    snapshot.columns = sqlite3_column_count(statement)-snapshot.hidden;
     if (snapshot.columns > 16)
         return SQLITE_TOOBIG;
     auto optional = [](const char *value) { return value ? value : ""; };
@@ -100,6 +128,11 @@ int ReadQuery::authorize(void *context, int action, const char *, const char *ar
     auto &self = *static_cast<ReadQuery *>(context);
     if (source)
         return SQLITE_DENY;
+    if (self._internal && action == SQLITE_PRAGMA)
+        return SQLITE_OK;
+    if (self._persisting && (action == SQLITE_TRANSACTION ||
+        (action == SQLITE_UPDATE && schema && !sqlite3_stricmp(schema, "main"))))
+        return SQLITE_OK;
     switch (action)
     {
     case SQLITE_CREATE_TABLE:
@@ -334,6 +367,17 @@ int ReadQuery::run(const std::string &sql, size_t budget, const Renderer &render
         return finish;
     }
     auto candidate = std::make_unique<ResultSnapshot>();
+    if (_save && _access == Access::Disposable && !transaction())
+    {
+        _internal = true;
+        auto keyed = QuerySave::captureKeys(_connection, statement, *candidate);
+        _internal = false;
+        if (keyed)
+        {
+            sqlite3_finalize(statement);
+            statement = keyed;
+        }
+    }
     ByteBuffer row, first, scratch;
     // The first step can reprepare on schema change, even for an empty result.
     if (code == SQLITE_OK)
@@ -342,6 +386,13 @@ int ReadQuery::run(const std::string &sql, size_t budget, const Renderer &render
         captureError(code);
         if (code == SQLITE_ROW || code == SQLITE_DONE)
         {
+            if (candidate->hidden)
+            {
+                _internal = true;
+                if (QuerySave::schema(_connection) != candidate->schemaVersion)
+                    code = SQLITE_SCHEMA;
+                _internal = false;
+            }
             int metadata = describe(statement, *candidate, budget);
             if (metadata != SQLITE_OK)
                 code = metadata;
@@ -350,7 +401,7 @@ int ReadQuery::run(const std::string &sql, size_t budget, const Renderer &render
     while (code == SQLITE_ROW)
     {
         row.clear();
-        code = capture(statement, row);
+        code = capture(statement, *candidate, row);
         if (code == SQLITE_OK && render)
         {
             scratch.clear();
@@ -381,6 +432,18 @@ int ReadQuery::run(const std::string &sql, size_t budget, const Renderer &render
     }
     if (candidate->flush().is_error())
         return SQLITE_IOERR;
+    if (!candidate->sources.empty())
+    {
+        size_t identity = sql.size()+4096+candidate->links.capacity()*sizeof(int64_t);
+        for (const auto &source : candidate->sources)
+            identity += source.keys.capacity()*sizeof(int64_t);
+        for (const auto &field : candidate->fields)
+            identity += field.size();
+        if (identity+candidate->metadataBytes+candidate->used > budget)
+            return SQLITE_TOOBIG;
+        candidate->metadataBytes += identity;
+        candidate->originSql = sql;
+    }
     _position = candidate->count ? 1 : 0;
     _row.swap(first);
     _result.swap(candidate);

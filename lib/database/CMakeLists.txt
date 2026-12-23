@@ -3,6 +3,8 @@ add_library(fuji_database STATIC
     DatabaseService.cpp
     ReadQuery.cpp
     QueryEdits.cpp
+    Persistence.cpp
+    QuerySave.cpp
     QueryText.cpp
     QueryProtocol.cpp
     ConsoleSession.cpp

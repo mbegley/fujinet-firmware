@@ -1,4 +1,5 @@
 #include "QueryText.h"
+#include "QuerySave.h"
 #include <charconv>
 #include <span>
 
@@ -183,23 +184,23 @@ Error inspect(const ResultSnapshot *result, const QueryProjection &projection, C
     case 1:
         if (property == 7)
             allowed = "sn";
-        if (!property || (property > (cursor.editing ? 8 : 4) && property != 11))
+        if (!property || (property > (cursor.saving ? 9 : cursor.editing ? 8 : 4) && property != 11))
             return Error::Unsupported;
         break;
     case 2:
-        if (property == 2 || property == 3 || (cursor.editing && (property == 4 || property == 5)))
+        if ((cursor.saving && property == 6) || property == 2 || property == 3 || (cursor.editing && (property == 4 || property == 5)))
             allowed = "r";
         else if (property != 1 && property != 7)
             return Error::Unsupported;
         break;
     case 3:
-        if (!property || (property > (cursor.editing ? 15 : 13) && property != 17))
+        if (!property || (property > (cursor.saving ? 18 : cursor.editing ? 15 : 13) && property != 17))
             return Error::Unsupported;
         if (property == 2)
             allowed = "sn";
         else if (property == 5 || property == 6 || property == 8)
             allowed = "c";
-        else if (property == 7 || property == 14 || property == 15 || (property >= 9 && property <= 11))
+        else if (property == 7 || (property >= 14 && property != 17) || (property >= 9 && property <= 11))
             allowed = "rc";
         break;
     case 4:
@@ -239,6 +240,23 @@ Error inspect(const ResultSnapshot *result, const QueryProjection &projection, C
         }
     }
     bool editable = result && result->count && cursor.database != "@catalog";
+    auto reason = [&](unsigned column) -> const char * {
+        if (!editable)
+            return "IDENTITY";
+        return cursor.config & 2 ? "READONLY" : QuerySave::reason(*result, column);
+    };
+    if ((category == 1 && property == 9) || (category == 2 && property == 6))
+    {
+        if (args.row && (!result || args.row > result->count))
+            return Error::Position;
+        if (category == 2 && !cursor.position && !args.row)
+            return unknown();
+        if (editable)
+            for (unsigned i = 0; i < result->columns; ++i)
+                if (!reason(i))
+                    return number(1);
+        return number(0);
+    }
     if (category == 1 && property >= 5 && property <= 8)
     {
         size_t dirty = result ? result->edits.size() : 0;
@@ -368,6 +386,11 @@ Error inspect(const ResultSnapshot *result, const QueryProjection &projection, C
     }
     if (!position)
         return unknown();
+    if (category == 3 && (property == 16 || property == 18))
+    {
+        auto why = reason(order.empty() ? selected-1 : order[selected-1]);
+        return property == 16 ? number(!why) : why ? scalar(response, why) : unknown();
+    }
     if (category == 3 && (property == 14 || property == 15))
         return number(property == 15 ? editable :
             result->changed(position, order.empty() ? selected-1 : order[selected-1]));
@@ -421,8 +444,8 @@ Error discover(uint8_t category, uint8_t property, std::string_view suffix, Reso
         case 15: case 16: return number(4096);
         case 18: return number(2 * 1024 * 1024);
         case 19: return number(r.used);
-        case 21: return number(1);
-        case 22: return number(ReadQuery::Execution{}.message.size());
+        case 21: return number(r.saving ? 32 : 1);
+        case 22: return number(r.saving ? 8192 : ReadQuery::Execution{}.message.size());
         case 23: return number(r.idle);
         default: return Error::Unsupported;
         }
@@ -430,6 +453,9 @@ Error discover(uint8_t category, uint8_t property, std::string_view suffix, Reso
     constexpr unsigned features[] = {0,1,2,3,4,5,6,7,8,9,10,11,12,14,15,16,17,18,20,21,22,23,44,45,47};
     constexpr unsigned editing[] = {0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,20,21,22,23,24,25,26,44,45,47};
     std::span<const unsigned> supported = r.editing ? std::span<const unsigned>(editing) : std::span<const unsigned>(features);
+    constexpr unsigned saves[] = {0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,20,21,22,23,24,25,26,27,28,29,30,44,45,47};
+    if (r.saving)
+        supported = saves;
     Selectors args;
     auto error = args.parse(suffix, property == 1 ? "f" : property == 6 ? "sn" : "");
     if (error != Error::None)
@@ -486,6 +512,9 @@ Diagnostic failure(const ReadQuery::Execution &execution)
     if (!execution.code)
         return {};
     Diagnostic issue{144, "SQL", execution.message.data(), execution.extended, execution.truncated};
+    if (!execution.details.empty())
+        return {144, execution.details.front().symbol, execution.details.front().message,
+                execution.extended, execution.truncated};
     switch (execution.code)
     {
     case SQLITE_BUSY: case SQLITE_LOCKED: issue.symbol = "BUSY"; break;
@@ -503,14 +532,14 @@ Diagnostic failure(const ReadQuery::Execution &execution)
 
 Error diagnostics(uint8_t category, uint8_t property, std::string_view suffix,
                   const ReadQuery::Execution &execution, uint8_t outcome,
-                  Diagnostic request, ByteBuffer &response)
+                  Diagnostic request, ByteBuffer &response, bool saving)
 {
     auto unknown = [&]() { return scalar(response, "\\N"); };
     auto number = [&](int64_t value) { return scalar(response, std::to_string(value)); };
     auto sql = outcome == 2 ? failure(execution) : Diagnostic{};
     if (category == 4)
     {
-        if (!property || property == 6 || property > 9)
+        if (!property || (!saving && property == 6) || property > 9)
             return Error::Unsupported;
         if (!suffix.empty())
             return Error::Request;
@@ -525,6 +554,7 @@ Error diagnostics(uint8_t category, uint8_t property, std::string_view suffix,
         case 3: return execution.insertId ? number(*execution.insertId) : unknown();
         case 4: return number(execution.hasResult);
         case 5: return number(execution.micros/1000);
+        case 6: return execution.saved ? number(*execution.saved) : unknown();
         case 8: return sql.native ? number(sql.native) : unknown();
         case 9: return sql.message ? label(response, sql.message) : unknown();
         }
@@ -556,6 +586,25 @@ Error diagnostics(uint8_t category, uint8_t property, std::string_view suffix,
     if (domain > 2 || (property == 10 && !index))
         return Error::Request;
     auto issue = domain == 2 ? sql : request;
+    if (domain == 2 && outcome == 2 && !execution.details.empty())
+    {
+        if (property == 6)
+            return number(execution.detected);
+        if (property == 7)
+            return number(execution.details.size());
+        if (property == 9)
+            return number(execution.validated);
+        if (property == 10)
+        {
+            if (index > execution.details.size())
+                return Error::Position;
+            const auto &item = execution.details[index-1];
+            auto id = [](unsigned value) { return value ? std::to_string(value) : "\\N"; };
+            std::string line = id(item.row)+","+id(item.column)+","+item.symbol+","+item.message+'\x9b';
+            response.assign(line.begin(), line.end());
+            return Error::None;
+        }
+    }
     if (property == 10 && (index != 1 || !issue.native))
         return Error::Position;
     if (property == 6 || property == 7)
