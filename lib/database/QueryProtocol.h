@@ -14,8 +14,8 @@ public:
     using Frame = std::array<uint8_t, 256>;
     using Token = std::array<uint8_t, 8>;
     enum class Operation : uint8_t { Start = 1, Open, Close, Execute, Position = 7, Append = 8, Abandon, OpenConfirmed, ValuePart, Value, OpenSave, OpenReload,
-                                     OpenBind, BindPart, BindFinal, ClearBinds,
-                                     Field = 65, Name, Fields, List, Meta, Config, Guard, Bind = 74, Edit, EditFields, Revert, Save, SaveAll, Reload };
+                                     OpenBind, BindPart, BindFinal, ClearBinds, OpenRaw,
+                                     Field = 65, Name, Fields, List, Meta, Config, Guard, Bind = 74, Edit, EditFields, Revert, Save, SaveAll, Reload, Raw, Seek = 83, Finish = 87 };
     struct Header
     {
         uint8_t major = 2, minor = 0, slot = 0;
@@ -75,7 +75,11 @@ private:
         bool confirmedClient = false, diagnostics = false, errorsOnly = false;
         bool reload = false, saving = false, acceptedSave = false, discovery = false, editing = false, poisoned = false;
         QueryEdits edit;
-        bool binding = false;
+        bool binding = false, rawEnabled = false;
+        static constexpr size_t rawCharge = 48 * 1024;
+        Header pin{};
+        ByteBuffer raw;
+        uint16_t rawRow = 0, rawColumn = 0;
         uint8_t bindIndex = 0, bindType = 0;
         ReadQuery::Bindings values;
         static constexpr size_t staging = 32 * 1024;
@@ -106,7 +110,7 @@ private:
     };
     std::array<QueryText::Diagnostic, control> _failedOpen{};
     uint16_t _cleanMinutes, _uploadMinutes;
-    Error inspect(Channel &channel, std::string_view body);
+    Error inspect(Channel &channel, std::string_view body, size_t budget);
     Error select(Channel &channel, std::string_view body);
     Error execute(Channel &channel, const std::string &sql, size_t budget);
     Error bindCommand(Channel &channel, std::string_view body, size_t budget);

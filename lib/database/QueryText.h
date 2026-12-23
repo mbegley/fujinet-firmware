@@ -21,8 +21,10 @@ struct Cursor
     bool transaction = false;
     uint8_t outcome = 0;
     bool editing = false, saving = false;
+    uint16_t rawColumn = 0;
 };
 enum class Error { None, Request, Position, Unsupported, Limit, Storage };
+Error pin(const ByteBuffer &typed, size_t index, ByteBuffer &bytes);
 Error provenance(const ResultSnapshot *result, const ReadQuery::Execution &execution,
                  uint8_t category, uint8_t property, ByteBuffer &response);
 Error inspect(const ResultSnapshot *result, const QueryProjection &projection, Cursor cursor,
@@ -43,7 +45,7 @@ struct Resources
     std::string_view handler;
     bool editing = false, saving = false;
     size_t editBytes = 0;
-    bool reload = false, binding = false;
+    bool reload = false, binding = false, raw = false;
 };
 Error discover(uint8_t category, uint8_t property, std::string_view suffix, Resources resources, ByteBuffer &out);
 Diagnostic local(uint8_t native);

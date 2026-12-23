@@ -50,13 +50,12 @@ int escape(ByteBuffer &row, const uint8_t *data, size_t length, bool fields, boo
 }
 }
 
-int render(const ByteBuffer &typed, ByteBuffer &row, const QueryProjection &projection, bool fields,
-           Geometry *geometry)
+struct Cell { uint8_t type; std::span<const uint8_t> bytes; };
+using Cells = std::array<Cell, 16>;
+
+static int decode(const ByteBuffer &typed, Cells &cells, size_t &count)
 {
     std::span<const uint8_t> input(typed);
-    struct Cell { uint8_t type; std::span<const uint8_t> bytes; };
-    std::array<Cell, 16> cells{};
-    size_t count = 0;
     while (!input.empty())
     {
         if (input.size() < 3)
@@ -70,6 +69,31 @@ int render(const ByteBuffer &typed, ByteBuffer &row, const QueryProjection &proj
         cells[count++] = {type, input.first(length)};
         input = input.subspan(length);
     }
+    return SQLITE_OK;
+}
+
+Error pin(const ByteBuffer &typed, size_t index, ByteBuffer &bytes)
+{
+    Cells cells{};
+    size_t count = 0;
+    if (decode(typed, cells, count) != SQLITE_OK || index >= count)
+        return Error::Storage;
+    auto [type, value] = cells[index];
+    if (type != 'T' && type != 'B' && type != 'N')
+        return Error::Unsupported;
+    if (value.size() > 4096)
+        return Error::Limit;
+    bytes.assign(value.begin(), value.end());
+    return Error::None;
+}
+
+int render(const ByteBuffer &typed, ByteBuffer &row, const QueryProjection &projection, bool fields,
+           Geometry *geometry)
+{
+    Cells cells{};
+    size_t count = 0;
+    if (decode(typed, cells, count) != SQLITE_OK)
+        return SQLITE_CORRUPT;
     const auto &order = projection.order;
     size_t visible = order.empty() ? count : order.size();
     for (size_t i = 0; i < visible; ++i)
@@ -253,7 +277,7 @@ Error inspect(const ResultSnapshot *result, const QueryProjection &projection, C
         case 2: return number(cursor.state);
         case 3: return number(0);
         case 4: return number(cursor.transaction);
-        case 5: return number(!cursor.transaction && (!result || result->edits.empty()));
+        case 5: return number(!cursor.rawColumn && !cursor.transaction && (!result || result->edits.empty()));
         case 6: return number((cursor.config & 2) != 0);
         case 7: return number(cursor.config);
         }
@@ -365,7 +389,7 @@ Error inspect(const ResultSnapshot *result, const QueryProjection &projection, C
         return !position ? unknown() : number(property == 5 ? editable : result->edits.contains(position));
     Geometry geometry{};
     ByteBuffer encoded;
-    size_t current = 0;
+    size_t current = cursor.rawColumn;
     auto measure = [&](unsigned row, bool fields) {
         ByteBuffer typed;
         if (result->effective(row, typed).is_error())
@@ -375,7 +399,7 @@ Error inspect(const ResultSnapshot *result, const QueryProjection &projection, C
             ? Error::None : Error::Limit;
     };
     bool fields = cursor.config & 32;
-    if (cursor.position && !exhausted && !args.column && category == 3)
+    if (!current && cursor.position && !exhausted && !args.column && category == 3)
     {
         if (auto error = measure(cursor.position, fields); error != Error::None)
             return error;
@@ -434,8 +458,8 @@ Error inspect(const ResultSnapshot *result, const QueryProjection &projection, C
     case 9: return number(field.tag == 'N');
     case 10: return number(field.raw);
     case 11: return number(field.end-field.start);
-    case 12: return number(field.end-delivered);
-    case 17: return number(delivered-field.start);
+    case 12: return number((cursor.rawColumn ? field.raw : field.end)-delivered);
+    case 17: return number(cursor.rawColumn ? delivered : delivered-field.start);
     default: return Error::Unsupported;
     }
 }
@@ -476,7 +500,10 @@ Error discover(uint8_t category, uint8_t property, std::string_view suffix, Reso
     constexpr unsigned saves[] = {0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,20,21,22,23,24,25,26,27,28,29,30,44,45,47};
     constexpr unsigned reloads[] = {0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,20,21,22,23,24,25,26,27,28,29,30,31,44,45,47};
     constexpr unsigned bindings[] = {0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,20,21,22,23,24,25,26,27,28,29,30,31,32,33,34,44,45,47};
-    if (r.binding)
+    constexpr unsigned raw[] = {0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,20,21,22,23,24,25,26,27,28,29,30,31,32,33,34,36,37,38,44,45,46,47};
+    if (r.raw)
+        supported = raw;
+    else if (r.binding)
         supported = bindings;
     else if (r.reload)
         supported = reloads;
