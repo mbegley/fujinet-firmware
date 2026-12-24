@@ -1409,6 +1409,64 @@ TEST_CASE("Confirmed SQL survives lost responses without re-executing mutations"
     protocol.configure({true, true, true});
     {
         start();
+        REQUIRE(protocol.read('H', 0, reply, length).is_success());
+        CHECK((reply[16] & 24) == 24);
+        open(0, Op::OpenAsync, std::string_view("\xc6\0books",7));
+        open(1, Op::OpenAsync, std::string_view("\xc4\0books",7));
+        auto first = packet(0, Op::Execute, "SELECT 1");
+        auto second = packet(1, Op::Execute, "SELECT 2");
+        REQUIRE(protocol.receive(first).is_success());
+        REQUIRE(protocol.receive(second).is_success());
+        auto next = packet(0, Op::Close, "");
+        auto ack = first;
+        ack.resize(32);
+        std::fill(ack.begin()+20, ack.end(), 0);
+        ack[30] = 1;
+        for (int phase = 0; phase < 2; ++phase)
+        {
+            REQUIRE(protocol.read('U', 0, reply, length).is_success());
+            CHECK(reply[30] == 1);
+            CHECK(std::equal(first.begin(), first.begin()+20, reply.begin()));
+            CHECK(protocol.receive(first).is_success());
+            CHECK(protocol.receive(next).is_error());
+            CHECK(protocol.acknowledge(ack).is_error());
+            CHECK(protocol.read('Y', 0, reply, length).is_error());
+            if (!phase)
+                protocol.process(0);
+        }
+        protocol.deliver();
+        REQUIRE(protocol.read('U', 0, reply, length).is_success());
+        CHECK(reply[30] == 2);
+        CHECK(protocol.read('Y', 0, reply, length).is_error());
+        CHECK(protocol.receive(next).is_error());
+        ack[16] ^= 1;
+        CHECK(protocol.acknowledge(ack).is_error());
+        confirm(first);
+        CHECK(protocol.read('Y', 0, reply, length).is_success());
+        REQUIRE(protocol.read('U', 1, reply, length).is_success());
+        CHECK(reply[30] == 1);
+        protocol.process(0);
+        protocol.deliver();
+        confirm(second);
+        --seq[0]; // Reuse the rejected CLOSE sequence.
+        for (auto slot : {0, 1})
+        {
+            for (bool refused : {false, true})
+            {
+                auto operation = packet(slot, Op::Execute, refused ? "SELECT ?" : "SELECT absent_column");
+                run(operation, refused ? 19 : 2);
+                CHECK(reply[60] == (refused ? 0 : 2));
+                auto close = packet(slot, Op::Close, "");
+                CHECK(protocol.receive(close).is_error());
+                CHECK(protocol.read('Y', slot * 4096, reply, length).is_error());
+                confirm(operation);
+                --seq[slot];
+            }
+            run(packet(slot, Op::Close, ""));
+        }
+    }
+    {
+        start();
         const std::string_view books("\xca\0books",7);
         const std::string_view config("\2\12\0\0\0\0\0",7);
         open(0, Op::OpenStream, std::string_view("\xc2\0books",7));

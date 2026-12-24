@@ -12,7 +12,7 @@ using Op = QueryProtocol::Operation;
 bool opening(Op op)
 {
     return op == Op::Open || op == Op::OpenConfirmed || op == Op::OpenSave || op == Op::OpenReload || op == Op::OpenBind ||
-           op == Op::OpenRaw || op == Op::OpenStream || op == Op::OpenBinary;
+           op == Op::OpenRaw || op == Op::OpenStream || op == Op::OpenBinary || op == Op::OpenAsync;
 }
 
 bool executing(Op op)
@@ -113,7 +113,7 @@ void QueryProtocol::Channel::clear()
     edit.clear();
     ReadQuery::Bindings{}.swap(values);
     bindIndex = 0;
-    binaryEnabled = streamEnabled = rawEnabled = false;
+    asyncEnabled = binaryEnabled = streamEnabled = rawEnabled = false;
     rawRow = 0;
     ByteBuffer{}.swap(raw);
     binding = reload = saving = editing = poisoned = false;
@@ -222,7 +222,7 @@ success_is_true QueryProtocol::read(char command, uint16_t aux, Frame &frame, si
         frame[13] = 255;
         frame[14] = 255;
         frame[15] = 255;
-        frame[16] = 7;
+        frame[16] = 31;
         frame[20] = control;
         u16le_t maximum{};
         maximum = frame.size();
@@ -258,11 +258,14 @@ success_is_true QueryProtocol::read(char command, uint16_t aux, Frame &frame, si
     if (command != 'Y' || slot >= control)
         RETURN_ERROR_AS_FALSE();
     auto &channel = _channels[slot];
+    if (channel.busy || !channel.open || (channel.unconfirmed && (channel.config & QueryText::asyncSql) &&
+        channel.request.operation == Operation::Execute))
+        RETURN_ERROR_AS_FALSE();
     bool temporary = aux & 0x800;
     bool raw = !temporary && (aux & 0x400);
     const auto &row = raw ? channel.raw : temporary ? channel.temporary : channel.row;
     size_t offset = (aux % (raw ? 1024 : 2048)) * 224U;
-    if (channel.busy || !channel.open || offset >= row.size())
+    if (offset >= row.size())
         RETURN_ERROR_AS_FALSE();
     Header header = raw ? channel.pin : temporary ? channel.temporaryStream : channel.stream;
     header.offset = offset;
@@ -437,6 +440,7 @@ QueryProtocol::Error QueryProtocol::perform(Channel &channel, size_t budget)
         channel.completed.header.session = freshToken();
         return Error::None;
     case Operation::OpenBinary:
+    case Operation::OpenAsync:
     case Operation::OpenStream:
     case Operation::OpenRaw:
     case Operation::OpenBind:
@@ -446,9 +450,11 @@ QueryProtocol::Error QueryProtocol::perform(Channel &channel, size_t budget)
     case Operation::Open:
     {
         if ((op == Operation::OpenReload || op == Operation::OpenBind || op == Operation::OpenRaw ||
-             op == Operation::OpenStream || op == Operation::OpenBinary) && budget < Channel::provenance)
+             op == Operation::OpenStream || op == Operation::OpenBinary || op == Operation::OpenAsync) &&
+            budget < Channel::provenance)
             return Error::Limit;
-        channel.binaryEnabled = op == Operation::OpenBinary;
+        channel.asyncEnabled = op == Operation::OpenAsync;
+        channel.binaryEnabled = channel.asyncEnabled || op == Operation::OpenBinary;
         auto limits = _limits;
         if (!channel.binaryEnabled)
         {
@@ -470,10 +476,13 @@ QueryProtocol::Error QueryProtocol::perform(Channel &channel, size_t budget)
         if (channel.saving && !channel.editing)
             return Error::Request;
         channel.query.enableSave(channel.saving);
-        if (body.empty() || (static_cast<uint8_t>(body.front()) &
-            ~(channel.binaryEnabled ? 0xfb : channel.editing ? 0xf3 : channel.discovery ? 0xb3 : channel.diagnostics ? 0x33 : 0x23)))
+        const uint8_t allowed = channel.asyncEnabled ? 0xff : channel.binaryEnabled ? 0xfb : channel.editing ? 0xf3 :
+                                channel.discovery ? 0xb3 : channel.diagnostics ? 0x33 : 0x23;
+        if (body.empty() || (static_cast<uint8_t>(body.front()) & ~allowed))
             return Error::Unsupported;
         channel.config = body.front() & 63;
+        if ((channel.config & QueryText::asyncSql) && body.substr(2).starts_with("@"))
+            return Error::Unsupported;
         if ((channel.config & QueryText::binaryRows) && ((channel.config & 32) || body.substr(2).starts_with("@")))
             return Error::Unsupported;
         return open(channel, body.substr(channel.diagnostics ? 2 : 1));
@@ -832,8 +841,9 @@ void QueryProtocol::deliver()
     }
     channel.status = channel.completed;
     auto op = channel.request.operation;
-    channel.unconfirmed = !(channel.config & 2) && (op == Operation::Execute || saving(op) ||
-                          (op == Operation::Reload && channel.reload));
+    channel.unconfirmed = (op == Operation::Execute && (channel.config & QueryText::asyncSql)) ||
+                          (!(channel.config & 2) && (op == Operation::Execute || saving(op) ||
+                          (op == Operation::Reload && channel.reload)));
     if (!channel.status.header.error)
     {
         if (opening(channel.request.operation))
@@ -1005,7 +1015,9 @@ QueryProtocol::Error QueryProtocol::inspect(Channel &channel, std::string_view b
                 return Error::Unsupported;
             if ((property & QueryText::binaryRows) && ((property & 32) || channel.database.starts_with("@")))
                 return Error::Unsupported;
-            if (property & ~(channel.binaryEnabled ? 59 : channel.diagnostics ? 51 : 35))
+            if ((property & QueryText::asyncSql) && channel.database.starts_with("@"))
+                return Error::Unsupported;
+            if (property & ~(channel.asyncEnabled ? 63 : channel.binaryEnabled ? 59 : channel.diagnostics ? 51 : 35))
                 return Error::Unsupported;
             if ((property & 2) && !(channel.config & 2))
                 return Error::Permission;
@@ -1045,7 +1057,7 @@ QueryProtocol::Error QueryProtocol::inspect(Channel &channel, std::string_view b
         resultCode = QueryText::discover(category, property, suffix,
             {active, used, result ? result->used : 0, minutes*60000, channel.database == "@system", _handler,
              channel.editing, channel.saving, result ? result->editBytes : 0, channel.reload, channel.binding,
-             channel.rawEnabled, channel.streamEnabled, channel.binaryEnabled, channel.query.limits()}, response);
+             channel.rawEnabled, channel.streamEnabled, channel.binaryEnabled, channel.query.limits(), channel.asyncEnabled}, response);
     }
     else if (channel.reload && ((category == 1 && (property == 10 || property == 12)) ||
                                 (category == 4 && property == 10)))
