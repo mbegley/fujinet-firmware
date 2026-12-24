@@ -1409,6 +1409,44 @@ TEST_CASE("Confirmed SQL survives lost responses without re-executing mutations"
     protocol.configure({true, true, true});
     {
         start();
+        const std::string_view books("\xca\0books",7);
+        const std::string_view config("\2\12\0\0\0\0\0",7);
+        open(0, Op::OpenStream, std::string_view("\xc2\0books",7));
+        run(packet(0, Op::Config, config), 12);
+        run(packet(0, Op::Close, ""));
+        for (auto op : {Op::OpenStream, Op::OpenBinary})
+        {
+            ++gen[0];
+            seq[0] = 0;
+            run(packet(0, op, op == Op::OpenStream ? books : std::string_view("\xea\0books",7)), 12);
+        }
+        open(0, Op::OpenBinary, books);
+        run(packet(0, Op::Execute, "SELECT NULL,-1,1.5,'1984',X'009BFF'"));
+        const ByteBuffer golden{
+            5,0, 0,0,0,0,0,
+            1,8,0,0,0, 255,255,255,255,255,255,255,255,
+            2,8,0,0,0, 0,0,0,0,0,0,248,63,
+            3,4,0,0,0, '1','9','8','4', 4,3,0,0,0, 0,155,255};
+        REQUIRE(protocol.read('Y', 0, reply, length).is_success());
+        CHECK(reply[28] == golden.size());
+        CHECK(std::equal(golden.begin(),golden.end(),reply.begin()+32));
+        auto page = reply;
+        run(packet(0, Op::Execute, "SELECT zeroblob(4096),zeroblob(4085)"), 4);
+        REQUIRE(protocol.read('Y', 0, reply, length).is_success());
+        CHECK(reply == page);
+        run(packet(0, Op::Execute, "SELECT zeroblob(4096),zeroblob(4084)"));
+        REQUIRE(protocol.read('Y', 36, reply, length).is_success());
+        CHECK(reply[28] == 128);
+        CHECK(reply[30] == 1);
+        run(packet(0, Op::Config, std::string_view("\2\2\1\0\0\0\0",7)), 4);
+        CHECK(reply[33] == 10);
+        ByteBuffer out;
+        for (ByteBuffer corrupt : {ByteBuffer{'F',3,0,'n','a','n'}, ByteBuffer{'I',1,0,'-'},
+                                   ByteBuffer{'N',1,0,0}, ByteBuffer{'B',2,0,1}, ByteBuffer{'?',0,0}})
+            CHECK(QueryText::renderRow(corrupt,out,{},8)==SQLITE_CORRUPT);
+    }
+    {
+        start();
         const std::string_view books("\xc2\0books",7);
         const std::string_view append("\1\0\0\0\2\3",6);
         const std::string_view replace("\1\0\0\0\1\4",6);

@@ -1,6 +1,11 @@
 #include "QueryText.h"
 #include "QuerySave.h"
+#include <algorithm>
+#include <bit>
 #include <charconv>
+#include <cmath>
+#include <limits>
+#include <type_traits>
 #include <span>
 
 namespace QueryText
@@ -85,6 +90,95 @@ Error pin(const ByteBuffer &typed, size_t index, ByteBuffer &bytes)
         return Error::Limit;
     bytes.assign(value.begin(), value.end());
     return Error::None;
+}
+
+namespace
+{
+using Payload = std::array<uint8_t, 8>;
+static_assert(sizeof(double) == 8 && std::numeric_limits<double>::is_iec559);
+
+template<typename T>
+int binaryNumber(std::span<const uint8_t> bytes, Payload &out)
+{
+    const auto *first = reinterpret_cast<const char *>(bytes.data());
+    T value{};
+    auto parsed = std::from_chars(first, first+bytes.size(), value);
+    if (parsed.ec != std::errc{} || parsed.ptr != first+bytes.size())
+        return SQLITE_CORRUPT;
+    if constexpr (std::is_floating_point_v<T>)
+        if (!std::isfinite(value))
+            return SQLITE_CORRUPT;
+    out = std::bit_cast<Payload>(value);
+    if constexpr (std::endian::native == std::endian::big)
+        std::ranges::reverse(out);
+    return SQLITE_OK;
+}
+}
+
+int renderRow(const ByteBuffer &typed, ByteBuffer &row, const QueryProjection &projection, uint8_t config,
+              Geometry *geometry)
+{
+    if (!(config & binaryRows))
+        return render(typed, row, projection, config & 32, geometry);
+
+    Cells cells{};
+    size_t count = 0;
+    if (decode(typed, cells, count) != SQLITE_OK || !count)
+        return SQLITE_CORRUPT;
+    const auto &order = projection.order;
+    size_t visible = order.empty() ? count : order.size();
+    if (visible > cells.size())
+        return SQLITE_CORRUPT;
+    size_t total = 2;
+    for (size_t i = 0; i < visible; ++i)
+    {
+        size_t index = order.empty() ? i : order[i];
+        if (index >= count)
+            return SQLITE_CORRUPT;
+        auto [tag, bytes] = cells[index];
+        size_t length = tag == 'I' || tag == 'F' ? sizeof(Payload) : bytes.size();
+        if (bytes.size() > 4096 || 5+length > ResultSnapshot::maxRow-total)
+            return SQLITE_TOOBIG;
+        total += 5+length;
+    }
+    row.reserve(total);
+    u16le_t columns{};
+    columns = visible;
+    row.assign(columns.bytes, columns.bytes+2);
+    for (size_t i = 0; i < visible; ++i)
+    {
+        auto [tag, bytes] = cells[order.empty() ? i : order[i]];
+        size_t raw = bytes.size();
+        Payload numeric{};
+        uint8_t type;
+        switch (tag)
+        {
+        case 'N':
+            if (raw)
+                return SQLITE_CORRUPT;
+            type = 0;
+            break;
+        case 'I': case 'F':
+            if (!raw || (tag == 'I' ? binaryNumber<int64_t>(bytes, numeric) :
+                                       binaryNumber<double>(bytes, numeric)) != SQLITE_OK)
+                return SQLITE_CORRUPT;
+            type = tag == 'I' ? 1 : 2;
+            bytes = numeric;
+            break;
+        case 'T': type = 3; break;
+        case 'B': type = 4; break;
+        default: return SQLITE_CORRUPT;
+        }
+        size_t start = row.size();
+        u32le_t length{};
+        length = bytes.size();
+        row.push_back(type);
+        row.insert(row.end(), length.bytes, length.bytes+4);
+        row.insert(row.end(), bytes.begin(), bytes.end());
+        if (geometry)
+            (*geometry)[i] = {tag, raw, start, row.size()};
+    }
+    return SQLITE_OK;
 }
 
 int render(const ByteBuffer &typed, ByteBuffer &row, const QueryProjection &projection, bool fields,
@@ -390,13 +484,16 @@ Error inspect(const ResultSnapshot *result, const QueryProjection &projection, C
     Geometry geometry{};
     ByteBuffer encoded;
     size_t current = cursor.rawColumn;
+    bool binary = cursor.config & binaryRows;
     auto measure = [&](unsigned row, bool fields) {
         ByteBuffer typed;
         if (result->effective(row, typed).is_error())
             return Error::Storage;
         encoded.clear();
-        return render(typed, encoded, projection, fields, &geometry) == SQLITE_OK
-            ? Error::None : Error::Limit;
+        int rc = renderRow(typed, encoded, projection, binary ? binaryRows : fields ? 32 : 0, &geometry);
+        if (rc == SQLITE_TOOBIG)
+            return Error::Limit;
+        return rc == SQLITE_OK ? Error::None : Error::Storage;
     };
     bool fields = cursor.config & 32;
     if (!current && cursor.position && !exhausted && !args.column && category == 3)
@@ -404,7 +501,7 @@ Error inspect(const ResultSnapshot *result, const QueryProjection &projection, C
         if (auto error = measure(cursor.position, fields); error != Error::None)
             return error;
         for (size_t i = 0; i < visible; ++i)
-            if (delivered <= geometry[i].end)
+            if (binary ? delivered < geometry[i].end : delivered <= geometry[i].end)
             {
                 current = i+1;
                 break;
@@ -458,8 +555,11 @@ Error inspect(const ResultSnapshot *result, const QueryProjection &projection, C
     case 9: return number(field.tag == 'N');
     case 10: return number(field.raw);
     case 11: return number(field.end-field.start);
-    case 12: return number((cursor.rawColumn ? field.raw : field.end)-delivered);
-    case 17: return number(cursor.rawColumn ? delivered : delivered-field.start);
+    case 12:
+        if (cursor.rawColumn)
+            return number(field.raw-delivered);
+        return number(field.end-std::max(delivered, field.start));
+    case 17: return number(cursor.rawColumn ? delivered : delivered-std::min(delivered, field.start));
     default: return Error::Unsupported;
     }
 }
@@ -502,7 +602,10 @@ Error discover(uint8_t category, uint8_t property, std::string_view suffix, Reso
     constexpr unsigned bindings[] = {0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,20,21,22,23,24,25,26,27,28,29,30,31,32,33,34,44,45,47};
     constexpr unsigned raw[] = {0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,20,21,22,23,24,25,26,27,28,29,30,31,32,33,34,36,37,38,44,45,46,47};
     constexpr unsigned streams[] = {0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,20,21,22,23,24,25,26,27,28,29,30,31,32,33,34,36,37,38,39,40,44,45,46,47};
-    if (r.stream)
+    constexpr unsigned binary[] = {0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,20,21,22,23,24,25,26,27,28,29,30,31,32,33,34,35,36,37,38,39,40,44,45,46,47};
+    if (r.binary)
+        supported = binary;
+    else if (r.stream)
         supported = streams;
     else if (r.raw)
         supported = raw;

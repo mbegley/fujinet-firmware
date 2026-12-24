@@ -12,7 +12,7 @@ using Op = QueryProtocol::Operation;
 bool opening(Op op)
 {
     return op == Op::Open || op == Op::OpenConfirmed || op == Op::OpenSave || op == Op::OpenReload || op == Op::OpenBind ||
-           op == Op::OpenRaw || op == Op::OpenStream;
+           op == Op::OpenRaw || op == Op::OpenStream || op == Op::OpenBinary;
 }
 
 bool executing(Op op)
@@ -112,7 +112,7 @@ void QueryProtocol::Channel::clear()
     edit.clear();
     ReadQuery::Bindings{}.swap(values);
     bindIndex = 0;
-    streamEnabled = rawEnabled = false;
+    binaryEnabled = streamEnabled = rawEnabled = false;
     rawRow = 0;
     ByteBuffer{}.swap(raw);
     binding = reload = saving = editing = poisoned = false;
@@ -221,7 +221,7 @@ success_is_true QueryProtocol::read(char command, uint16_t aux, Frame &frame, si
         frame[13] = 255;
         frame[14] = 255;
         frame[15] = 255;
-        frame[16] = 3;
+        frame[16] = 7;
         frame[20] = control;
         u16le_t maximum{};
         maximum = frame.size();
@@ -435,6 +435,7 @@ QueryProtocol::Error QueryProtocol::perform(Channel &channel, size_t budget)
         channel.completed.echo = channel.request.session;
         channel.completed.header.session = freshToken();
         return Error::None;
+    case Operation::OpenBinary:
     case Operation::OpenStream:
     case Operation::OpenRaw:
     case Operation::OpenBind:
@@ -443,9 +444,10 @@ QueryProtocol::Error QueryProtocol::perform(Channel &channel, size_t budget)
     case Operation::OpenConfirmed:
     case Operation::Open:
         if ((op == Operation::OpenReload || op == Operation::OpenBind || op == Operation::OpenRaw ||
-             op == Operation::OpenStream) && budget < Channel::provenance)
+             op == Operation::OpenStream || op == Operation::OpenBinary) && budget < Channel::provenance)
             return Error::Limit;
-        channel.streamEnabled = op == Operation::OpenStream;
+        channel.binaryEnabled = op == Operation::OpenBinary;
+        channel.streamEnabled = channel.binaryEnabled || op == Operation::OpenStream;
         channel.rawEnabled = channel.streamEnabled || op == Operation::OpenRaw;
         channel.binding = channel.rawEnabled || op == Operation::OpenBind;
         channel.query.enableBinding(channel.binding);
@@ -460,9 +462,11 @@ QueryProtocol::Error QueryProtocol::perform(Channel &channel, size_t budget)
             return Error::Request;
         channel.query.enableSave(channel.saving);
         if (body.empty() || (static_cast<uint8_t>(body.front()) &
-            ~(channel.editing ? 0xf3 : channel.discovery ? 0xb3 : channel.diagnostics ? 0x33 : 0x23)))
+            ~(channel.binaryEnabled ? 0xfb : channel.editing ? 0xf3 : channel.discovery ? 0xb3 : channel.diagnostics ? 0x33 : 0x23)))
             return Error::Unsupported;
         channel.config = body.front() & 63;
+        if ((channel.config & QueryText::binaryRows) && ((channel.config & 32) || body.substr(2).starts_with("@")))
+            return Error::Unsupported;
         return open(channel, body.substr(channel.diagnostics ? 2 : 1));
     case Operation::Bind:
     case Operation::ClearBinds:
@@ -502,9 +506,9 @@ QueryProtocol::Error QueryProtocol::perform(Channel &channel, size_t budget)
         int rc = channel.query.save(op == Operation::Save ? channel.query.position() : 0, budget,
             [&](const ByteBuffer &typed, ByteBuffer &row) {
                 ByteBuffer full;
-                if (QueryText::render(typed, full, {}, channel.config & 32) != SQLITE_OK)
+                if (QueryText::renderRow(typed, full, {}, channel.config) != SQLITE_OK)
                     return SQLITE_TOOBIG;
-                return QueryText::render(typed, row, channel.projection, channel.config & 32);
+                return QueryText::renderRow(typed, row, channel.projection, channel.config);
             }, changed);
         if (rc != SQLITE_OK)
         {
@@ -571,10 +575,12 @@ QueryProtocol::Error QueryProtocol::perform(Channel &channel, size_t budget)
             return Error::Request;
         std::memcpy(&position, body.data(), sizeof(position));
         int code = channel.query.selectRow(position, [&](const auto &typed, auto &row) {
-            return QueryText::render(typed, row, channel.projection, channel.config & 32);
+            return QueryText::renderRow(typed, row, channel.projection, channel.config);
         });
         if (code == SQLITE_RANGE)
             return Error::Position;
+        if (code == SQLITE_TOOBIG)
+            return Error::Limit;
         return code == SQLITE_OK ? Error::None : Error::Storage;
     }
     case Operation::Close:
@@ -634,7 +640,7 @@ QueryProtocol::Error QueryProtocol::execute(Channel &channel, const std::string 
     const auto &values = channel.request.operation == Operation::Reload ?
                          channel.query.result()->originBindings : channel.values;
     int code = channel.query.execute(sql, budget, [&](const auto &typed, auto &row) {
-        return QueryText::render(typed, row, {}, channel.config & 32);
+        return QueryText::renderRow(typed, row, {}, channel.config);
     }, values);
     if (code == SQLITE_OK && channel.query.execution().hasResult)
     {
@@ -915,7 +921,7 @@ QueryProtocol::Error QueryProtocol::select(Channel &channel, std::string_view bo
     else
     {
         int code = channel.query.selectRow(position, [&](const auto &typed, auto &row) {
-            return QueryText::render(typed, row, projection, channel.config & 32);
+            return QueryText::renderRow(typed, row, projection, channel.config);
         });
         if (code != SQLITE_OK)
             return code == SQLITE_TOOBIG ? Error::Limit : Error::Storage;
@@ -987,15 +993,17 @@ QueryProtocol::Error QueryProtocol::inspect(Channel &channel, std::string_view b
         {
             if (channel.database == "@catalog" && (property & 16))
                 return Error::Unsupported;
-            if (property & ~(channel.diagnostics ? 51 : 35))
+            if ((property & QueryText::binaryRows) && ((property & 32) || channel.database.starts_with("@")))
+                return Error::Unsupported;
+            if (property & ~(channel.binaryEnabled ? 59 : channel.diagnostics ? 51 : 35))
                 return Error::Unsupported;
             if ((property & 2) && !(channel.config & 2))
                 return Error::Permission;
             uint8_t config = property | (channel.config & 2);
-            if (((config ^ channel.config) & 33) && position && !eof)
+            if (((config ^ channel.config) & 41) && position && !eof)
             {
                 int code = channel.query.selectRow(position, [&](const auto &typed, auto &row) {
-                    return QueryText::render(typed, row, channel.projection, config & 32);
+                    return QueryText::renderRow(typed, row, channel.projection, config);
                 });
                 if (code != SQLITE_OK)
                     return code == SQLITE_TOOBIG ? Error::Limit : Error::Storage;
@@ -1027,7 +1035,7 @@ QueryProtocol::Error QueryProtocol::inspect(Channel &channel, std::string_view b
         resultCode = QueryText::discover(category, property, suffix,
             {active, used, result ? result->used : 0, minutes*60000, channel.database == "@system", _handler,
              channel.editing, channel.saving, result ? result->editBytes : 0, channel.reload, channel.binding,
-             channel.rawEnabled, channel.streamEnabled}, response);
+             channel.rawEnabled, channel.streamEnabled, channel.binaryEnabled}, response);
     }
     else if (channel.reload && ((category == 1 && (property == 10 || property == 12)) ||
                                 (category == 4 && property == 10)))
@@ -1253,9 +1261,9 @@ QueryProtocol::Error QueryProtocol::editCommand(Channel &channel, std::string_vi
     }
     auto render = [&](const ByteBuffer &typed, ByteBuffer &row) {
         ByteBuffer full;
-        if (QueryText::render(typed, full, {}, channel.config & 32) != SQLITE_OK)
+        if (QueryText::renderRow(typed, full, {}, channel.config) != SQLITE_OK)
             return SQLITE_TOOBIG;
-        return QueryText::render(typed, row, channel.projection, channel.config & 32);
+        return QueryText::renderRow(typed, row, channel.projection, channel.config);
     };
     using State = QueryEdits::Result;
     State state;

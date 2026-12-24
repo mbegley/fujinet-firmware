@@ -10,6 +10,9 @@ struct Field
     size_t raw, start, end;
 };
 using Geometry = std::array<Field, 16>;
+constexpr uint8_t binaryRows = 8;
+int renderRow(const ByteBuffer &typed, ByteBuffer &row, const QueryProjection &projection, uint8_t config,
+              Geometry *geometry = nullptr);
 int render(const ByteBuffer &typed, ByteBuffer &row, const QueryProjection &projection, bool fields,
            Geometry *geometry = nullptr);
 
@@ -45,7 +48,7 @@ struct Resources
     std::string_view handler;
     bool editing = false, saving = false;
     size_t editBytes = 0;
-    bool reload = false, binding = false, raw = false, stream = false;
+    bool reload = false, binding = false, raw = false, stream = false, binary = false;
 };
 Error discover(uint8_t category, uint8_t property, std::string_view suffix, Resources resources, ByteBuffer &out);
 Diagnostic local(uint8_t native);
