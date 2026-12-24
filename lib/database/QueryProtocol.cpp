@@ -82,10 +82,10 @@ QueryProtocol::Clock::time_point QueryProtocol::expiry() const
     return deadline;
 }
 
-void QueryProtocol::expire()
+void QueryProtocol::expire(Clock::time_point now)
 {
     auto earliest = expiry();
-    if (earliest == Clock::time_point::max())
+    if (_cleanup != idle || earliest == Clock::time_point::max() || earliest > now)
         return;
     for (uint8_t idx = 0; idx < control; ++idx)
     {
@@ -703,6 +703,9 @@ QueryProtocol::Error QueryProtocol::execute(Channel &channel, const std::string 
 
 void QueryProtocol::process(size_t legacyBytes)
 {
+    // START can arrive after selection but before worker dispatch.
+    if (_active != control && _channels[control].busy)
+        return;
     auto &channel = _channels[_active];
     auto &completed = channel.completed;
     completed = {};

@@ -362,7 +362,7 @@ DatabaseService::Clock::time_point DatabaseService::serviceClients(std::unique_l
     }
     if (_query && Clock::now() >= _query->expiry())
     {
-        _query->expire();
+        _query->expire(Clock::now());
         lock.unlock();
         _query->clearExpired();
         lock.lock();

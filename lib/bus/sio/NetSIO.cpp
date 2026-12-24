@@ -159,8 +159,7 @@ bool NetSIO::poll(int ms)
 {
     if (_initialized)
     {
-        if (handle_netsio() > 0)
-            return true;
+        // Leave COMMAND_ON for the next service pass so it sees the line asserted.
         return (wait_sock_readable(ms));
     }
     fnSystem.delay(ms);

@@ -42,7 +42,7 @@ public:
     success_is_true acknowledge(Bytes data);
     bool pending() const { return _active != idle; }
     Clock::time_point expiry() const;
-    void expire();
+    void expire(Clock::time_point now);
     void clearExpired();
     void process(size_t legacyBytes);
     void deliver();
@@ -106,7 +106,8 @@ private:
         ByteBuffer last, row;
         Status status{};
         Clock::time_point expiry = Clock::time_point::max();
-        bool busy = false, open = false, expired = false;
+        std::atomic_bool busy{false};
+        bool open = false, expired = false;
         // Freeze eligibility at acceptance. Only the cancel flag changes while busy.
         bool cancellable = false;
         std::atomic_bool cancelRequested{false};

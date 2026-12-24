@@ -479,7 +479,7 @@ TEST_CASE("Query protocol fences generations and preserves the last published ro
     REQUIRE(protocol.read('Y', 0, response, length).is_success());
     CHECK(response[32] == '4');
     CHECK(response[33] == '2');
-    protocol.expire();
+    protocol.expire(protocol.expiry());
     protocol.clearExpired();
     CHECK(protocol.receive(prefix).is_error());
     CHECK(protocol.read('Y', 0, response, length).is_error());
@@ -645,11 +645,18 @@ TEST_CASE("Eight independent Q slots share admission, expiry and a reset fence")
     complete(5);
     fragment.back() = 'X';
     CHECK(protocol.receive(fragment).is_error());
-    protocol.expire();
-    protocol.clearExpired();
+    auto deadline = protocol.expiry();
+    protocol.expire(deadline - std::chrono::milliseconds(1));
+    REQUIRE(protocol.receive(fragment).is_error());
+    fragment.back() = ' ';
+    REQUIRE(protocol.receive(fragment).is_success());
+    protocol.expire(protocol.expiry());
+    CHECK(protocol.receive(fragment).is_error());
     CHECK(protocol.read('Y', 5*4096, reply, size).is_error());
     CHECK(protocol.read('Y', 6*4096, reply, size).is_success());
     auto reopened = queue(5, Op::Open, 1, "\002BOOKS", 2);
+    protocol.expire(protocol.expiry() + std::chrono::seconds(1));
+    protocol.clearExpired();
     complete(5);
     CHECK(protocol.receive(fragment).is_error());
     CHECK(protocol.read('Y', 5*4096, reply, size).is_error());
@@ -1499,6 +1506,100 @@ TEST_CASE("Confirmed SQL survives lost responses without re-executing mutations"
         return bytes;
     };
     protocol.configure({true, true, true});
+    // START before dispatch must discard even the first selected slot.
+    for (bool dispatched : {false, true})
+    {
+        start();
+        open(0);
+        open(1);
+        auto first = packet(0, Op::Execute, "UPDATE t SET v=v+1");
+        auto second = packet(1, Op::Execute, "UPDATE t SET v=v+10");
+        REQUIRE(protocol.receive(first).is_success());
+        REQUIRE(protocol.receive(second).is_success());
+        if (dispatched)
+            protocol.process(0);
+        REQUIRE(protocol.read('H', 0, reply, length).is_success());
+        std::copy_n(reply.begin()+4, 8, token.begin());
+        auto reset = packet(8, Op::Start, std::string(8, 0));
+        REQUIRE(protocol.receive(reset).is_success());
+        REQUIRE(protocol.receive(reset).is_success());
+        CHECK(protocol.read('U', 0, reply, length).is_error());
+        CHECK(protocol.receive(first).is_error());
+        if (!dispatched)
+            protocol.process(0);
+        protocol.deliver();
+        if (protocol.pending())
+        {
+            protocol.process(0);
+            protocol.deliver();
+        }
+        REQUIRE(protocol.read('U', 8, reply, length).is_success());
+        CHECK(reply[30] == 2);
+        CHECK(protocol.receive(reset).is_success());
+        CHECK_FALSE(protocol.pending());
+        CHECK(protocol.receive(first).is_error());
+        CHECK(protocol.receive(second).is_error());
+        CHECK(protocol.read('Y', 0, reply, length).is_error());
+        REQUIRE(value() == (dispatched ? 6 : 5));
+    }
+    start();
+    open(0);
+    sql("UPDATE t SET v=5");
+    {
+        start();
+        open(1, Op::OpenCancel, std::string_view("\xc2\0@system", 9));
+        auto resource = [&](unsigned property) {
+            std::string body(7, 0);
+            body[0] = 7;
+            body[1] = property;
+            run(packet(1, Op::Meta, body));
+            REQUIRE(protocol.read('Y', 6144, reply, length).is_success());
+            return std::stoi(std::string(reinterpret_cast<char *>(reply.data()+32), reply[28]));
+        };
+        auto baseline = resource(19);
+        for (unsigned cycle = 0; cycle < 8; ++cycle)
+        {
+            open(0, Op::OpenCancel, std::string_view("\xc4\0books", 7));
+            sql("SELECT v FROM t");
+            CHECK(resource(6) == 1);
+            CHECK(resource(19) > baseline);
+            if (cycle % 2)
+            {
+                run(packet(0, Op::Edit, std::string_view("\1\0\0\0\1\0", 6)));
+                run(packet(0, Op::Value, "9"));
+                REQUIRE((reply[32] & 8) != 0);
+            }
+            else
+                sql("BEGIN");
+            auto last = cycle % 2 ? packet(0, Op::Meta, std::string_view("\1\1\1\0\0\0\0", 7)) :
+                                    packet(0, Op::Execute, "UPDATE t SET v=v+1");
+            run(last);
+            if (cycle % 2)
+                REQUIRE(protocol.read('Y', 2048, reply, length).is_success());
+            REQUIRE(protocol.read('U', 1, reply, length).is_success());
+            auto deadline = protocol.expiry();
+            protocol.expire(deadline - std::chrono::milliseconds(1));
+            REQUIRE(protocol.read('U', 0, reply, length).is_success());
+            CHECK(reply[31] == 0);
+            CHECK(protocol.expiry() >= deadline);
+            REQUIRE(protocol.read('U', 1, reply, length).is_success());
+            protocol.expire(protocol.expiry() + std::chrono::milliseconds(1));
+            CHECK(protocol.receive(last).is_error());
+            CHECK(protocol.read('Y', 0, reply, length).is_error());
+            CHECK(protocol.read('Y', 2048, reply, length).is_error());
+            last.resize(32);
+            std::fill(last.begin()+20, last.end(), 0);
+            for (auto action : {1, 2})
+            {
+                last[30] = action;
+                CHECK(protocol.acknowledge(last).is_error());
+            }
+            protocol.clearExpired();
+            CHECK(resource(6) == 0);
+            CHECK(resource(19) == baseline);
+            CHECK(value() == 5);
+        }
+    }
     {
         start();
         REQUIRE(protocol.read('H', 0, reply, length).is_success());
@@ -1745,7 +1846,7 @@ TEST_CASE("Confirmed SQL survives lost responses without re-executing mutations"
         target();
         run(packet(0, Op::StreamWrite, append));
         CHECK(reply[20] == 4);
-        protocol.expire();
+        protocol.expire(protocol.expiry());
         protocol.clearExpired();
         CHECK(protocol.read('Y', 0, reply, length).is_error());
         open(0, Op::OpenStream, books);
@@ -1806,7 +1907,7 @@ TEST_CASE("Confirmed SQL survives lost responses without re-executing mutations"
         open(0, Op::OpenRaw, books);
         sql("SELECT 'expires'");
         run(packet(0, Op::Raw, field));
-        protocol.expire();
+        protocol.expire(protocol.expiry());
         CHECK(protocol.read('Y', 1024, reply, length).is_error());
         protocol.clearExpired();
         ByteBuffer invalid{1}, previous{'a'};
@@ -1850,7 +1951,7 @@ TEST_CASE("Confirmed SQL survives lost responses without re-executing mutations"
         bind("1");
         run(packet(0,Op::Bind,"\1\3"));
         run(packet(0,Op::BindPart,"ab"));
-        protocol.expire();
+        protocol.expire(protocol.expiry());
         protocol.clearExpired();
         open(0,Op::OpenBind,std::string_view("\xc0\0books",7));
         sql("SELECT ?",19);
@@ -2018,7 +2119,7 @@ TEST_CASE("Confirmed SQL survives lost responses without re-executing mutations"
         run(packet(0,Op::Guard,""));
         run(packet(0,Op::Edit,first));
         run(packet(0,Op::Value,"42"));
-        protocol.expire();
+        protocol.expire(protocol.expiry());
         protocol.clearExpired();
         CHECK_FALSE(protocol.owns("books"));
         CHECK(value() == 5);
@@ -2089,7 +2190,7 @@ TEST_CASE("Confirmed SQL survives lost responses without re-executing mutations"
         auto begin = packet(1, Op::Execute, "BEGIN");
         run(begin);
         sql("DROP DATABASE mail CONFIRM mail", 7);
-        protocol.expire();
+        protocol.expire(protocol.expiry());
         protocol.clearExpired();
         CHECK_FALSE(protocol.owns("mail"));
         CHECK(protocol.acknowledge(begin).is_error());
@@ -2258,7 +2359,7 @@ TEST_CASE("Confirmed SQL survives lost responses without re-executing mutations"
         {
             auto pending = packet(0, Op::Execute, "UPDATE t SET v=v+1");
             run(pending);
-            protocol.expire();
+            protocol.expire(protocol.expiry());
             protocol.clearExpired();
             CHECK(protocol.receive(pending).is_error());
         }
