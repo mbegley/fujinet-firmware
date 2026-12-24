@@ -51,7 +51,7 @@ struct Resources
     size_t editBytes = 0;
     bool reload = false, binding = false, raw = false, stream = false, binary = false;
     QueryLimits limits{};
-    bool asyncEnabled = false;
+    bool asyncEnabled = false, cancelEnabled = false;
 };
 Error discover(uint8_t category, uint8_t property, std::string_view suffix, Resources resources, ByteBuffer &out);
 Diagnostic local(uint8_t native);

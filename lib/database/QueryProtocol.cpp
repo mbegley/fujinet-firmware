@@ -12,7 +12,7 @@ using Op = QueryProtocol::Operation;
 bool opening(Op op)
 {
     return op == Op::Open || op == Op::OpenConfirmed || op == Op::OpenSave || op == Op::OpenReload || op == Op::OpenBind ||
-           op == Op::OpenRaw || op == Op::OpenStream || op == Op::OpenBinary || op == Op::OpenAsync;
+           op == Op::OpenRaw || op == Op::OpenStream || op == Op::OpenBinary || op == Op::OpenAsync || op == Op::OpenCancel;
 }
 
 bool executing(Op op)
@@ -113,7 +113,7 @@ void QueryProtocol::Channel::clear()
     edit.clear();
     ReadQuery::Bindings{}.swap(values);
     bindIndex = 0;
-    asyncEnabled = binaryEnabled = streamEnabled = rawEnabled = false;
+    cancelEnabled = asyncEnabled = binaryEnabled = streamEnabled = rawEnabled = false;
     rawRow = 0;
     ByteBuffer{}.swap(raw);
     binding = reload = saving = editing = poisoned = false;
@@ -185,6 +185,9 @@ success_is_true QueryProtocol::receive(Bytes data)
                  header.sequence != channel.request.sequence + 1)
             RETURN_ERROR_AS_FALSE();
     }
+    channel.cancellable = header.operation == Operation::Execute && channel.cancelEnabled &&
+                          (channel.status.config & QueryText::asyncSql);
+    channel.cancelRequested = false;
     channel.request = header;
     channel.last.assign(data.begin(), data.end());
     channel.busy = true;
@@ -200,9 +203,17 @@ success_is_true QueryProtocol::acknowledge(Bytes data)
     if (data.size() != sizeof(Header) || data[2] > control || _channels[control].busy)
         RETURN_ERROR_AS_FALSE();
     auto &channel = _channels[data[2]];
-    if (channel.busy || channel.expired || channel.last.empty() || data[30] != 1 || data[31] ||
+    if (channel.expired || channel.last.empty() || data[31] ||
         std::memcmp(data.data(), &channel.request, 20) ||
         std::any_of(data.begin()+20, data.begin()+30, [](uint8_t byte){ return byte != 0; }))
+        RETURN_ERROR_AS_FALSE();
+    if (data[30] == 2 && channel.cancellable && (channel.busy || channel.unconfirmed))
+    {
+        if (channel.busy)
+            channel.cancelRequested = true;
+        RETURN_SUCCESS_AS_TRUE();
+    }
+    if (data[30] != 1 || channel.busy)
         RETURN_ERROR_AS_FALSE();
     channel.unconfirmed = false;
     channel.touch();
@@ -222,7 +233,7 @@ success_is_true QueryProtocol::read(char command, uint16_t aux, Frame &frame, si
         frame[13] = 255;
         frame[14] = 255;
         frame[15] = 255;
-        frame[16] = 31;
+        frame[16] = 63;
         frame[20] = control;
         u16le_t maximum{};
         maximum = frame.size();
@@ -440,6 +451,7 @@ QueryProtocol::Error QueryProtocol::perform(Channel &channel, size_t budget)
         channel.completed.header.session = freshToken();
         return Error::None;
     case Operation::OpenBinary:
+    case Operation::OpenCancel:
     case Operation::OpenAsync:
     case Operation::OpenStream:
     case Operation::OpenRaw:
@@ -450,10 +462,12 @@ QueryProtocol::Error QueryProtocol::perform(Channel &channel, size_t budget)
     case Operation::Open:
     {
         if ((op == Operation::OpenReload || op == Operation::OpenBind || op == Operation::OpenRaw ||
-             op == Operation::OpenStream || op == Operation::OpenBinary || op == Operation::OpenAsync) &&
+             op == Operation::OpenStream || op == Operation::OpenBinary || op == Operation::OpenAsync ||
+             op == Operation::OpenCancel) &&
             budget < Channel::provenance)
             return Error::Limit;
-        channel.asyncEnabled = op == Operation::OpenAsync;
+        channel.cancelEnabled = op == Operation::OpenCancel;
+        channel.asyncEnabled = channel.cancelEnabled || op == Operation::OpenAsync;
         channel.binaryEnabled = channel.asyncEnabled || op == Operation::OpenBinary;
         auto limits = _limits;
         if (!channel.binaryEnabled)
@@ -660,7 +674,12 @@ QueryProtocol::Error QueryProtocol::execute(Channel &channel, const std::string 
                          channel.query.result()->originBindings : channel.values;
     int code = channel.query.execute(sql, budget, [&](const auto &typed, auto &row) {
         return QueryText::renderRow(typed, row, {}, channel.config);
-    }, values);
+    }, values, channel.cancellable ? &channel.cancelRequested : nullptr);
+    if (channel.query.execution().cancelled)
+    {
+        channel.completed.sqlite = channel.query.execution().extended;
+        return Error::Cancelled;
+    }
     if (code == SQLITE_OK && channel.query.execution().hasResult)
     {
         channel.projection.order.clear();
@@ -699,14 +718,15 @@ void QueryProtocol::process(size_t legacyBytes)
     auto error = perform(channel, std::min<size_t>({QueryLimits::candidateBytes, pool - std::min(pool, used),
                                                   global - std::min(global, used + legacyBytes)}));
     auto &header = completed.header;
-    header.flags = error == Error::None ? 2 : 3;
+    header.flags = error == Error::None ? 2 : error == Error::Cancelled ? 4 : 3;
     header.error = static_cast<uint8_t>(error);
     completed.outcome = header.flags - 1;
     const auto op = channel.request.operation;
     QueryText::Diagnostic issue{};
     switch (error)
     {
-    case Error::None: break;
+    case Error::None:
+    case Error::Cancelled: break;
     case Error::Parameter: issue = {144, "PARAM", "Match SQL slots or clear pending bindings."}; break;
     case Error::BindValue: issue = {144, "BIND", "Invalid parameter value. Abandon the transfer."}; break;
     case Error::Dirty: issue = {144, "DIRTY", "Revert pending edits before replacing or closing."}; break;
@@ -758,7 +778,7 @@ void QueryProtocol::process(size_t legacyBytes)
                         error == Error::Parameter || error == Error::Request ||
                         channel.errorsOnly || channel.database.starts_with("@") ||
                         (op == Operation::Reload && !completed.sqlite) || attempt.rejected || !attempt.code;
-        if (channel.diagnostics && error != Error::None && error != Error::Storage && rejected)
+        if (channel.diagnostics && error != Error::None && error != Error::Storage && error != Error::Cancelled && rejected)
         {
             if (attempt.engine && completed.sqlite)
                 issue.extended = attempt.extended;
@@ -1057,7 +1077,7 @@ QueryProtocol::Error QueryProtocol::inspect(Channel &channel, std::string_view b
         resultCode = QueryText::discover(category, property, suffix,
             {active, used, result ? result->used : 0, minutes*60000, channel.database == "@system", _handler,
              channel.editing, channel.saving, result ? result->editBytes : 0, channel.reload, channel.binding,
-             channel.rawEnabled, channel.streamEnabled, channel.binaryEnabled, channel.query.limits(), channel.asyncEnabled}, response);
+             channel.rawEnabled, channel.streamEnabled, channel.binaryEnabled, channel.query.limits(), channel.asyncEnabled, channel.cancelEnabled}, response);
     }
     else if (channel.reload && ((category == 1 && (property == 10 || property == 12)) ||
                                 (category == 4 && property == 10)))

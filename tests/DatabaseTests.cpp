@@ -1308,6 +1308,98 @@ TEST_CASE("Q parameter markers agree with SQLite and bound snapshots own their v
     CHECK(old->originBindings[0] == number(9));
 }
 
+TEST_CASE("An interrupted SQLite write reports the actual transaction state")
+{
+    Fixture fixture;
+    fixture.create("CREATE TABLE t(id INTEGER PRIMARY KEY,v);"
+                   "WITH RECURSIVE n(x) AS (VALUES(1) UNION ALL SELECT x+1 FROM n WHERE x<500) "
+                   "INSERT INTO t SELECT x,0 FROM n");
+    // Arm cancellation inside sqlite3_step, after the worker's pre-step checkpoint.
+    static std::atomic_bool stop{false};
+    auto install = +[](sqlite3 *db, char **, const sqlite3_api_routines *) {
+        sqlite3_commit_hook(db, [](void *) {
+            stop = true;
+            return 0;
+        }, nullptr);
+        return sqlite3_trace_v2(db, SQLITE_TRACE_STMT, [](unsigned, void *, void *, void *sql) {
+            if (std::string_view(static_cast<char *>(sql)) == "UPDATE t SET v=v+1")
+                stop = true;
+            return 0;
+        }, nullptr);
+    };
+    auto extension = reinterpret_cast<void (*)()>(install);
+    REQUIRE(sqlite3_auto_extension(extension) == SQLITE_OK);
+    ReadQuery query;
+    auto rc = query.open(fixture.path, ReadQuery::Access::Disposable);
+    REQUIRE(sqlite3_cancel_auto_extension(extension) == 1);
+    REQUIRE(rc == SQLITE_OK);
+    constexpr auto budget = QueryLimits::candidateBytes;
+    REQUIRE(query.execute("BEGIN", budget, {}) == SQLITE_OK);
+    REQUIRE(query.execute("UPDATE t SET v=7 WHERE id=1", budget, {}) == SQLITE_OK);
+    stop = true;
+    REQUIRE(query.execute("ROLLBACK", budget, {}, {}, &stop) == SQLITE_INTERRUPT);
+    CHECK(query.transaction());
+    CHECK_FALSE(query.execution().engine);
+    stop = false;
+    REQUIRE(query.execute("UPDATE t SET v=v+1", budget, {}, {}, &stop) == SQLITE_INTERRUPT);
+    CHECK(query.execution().cancelled);
+    CHECK(query.execution().engine);
+    CHECK(query.execution().extended == SQLITE_INTERRUPT);
+    CHECK_FALSE(query.transaction());
+    REQUIRE(query.execute("SELECT id FROM t WHERE v<>0", budget, {}) == SQLITE_OK);
+    CHECK(query.result()->count == 0);
+    stop = false;
+    REQUIRE(query.execute("UPDATE t SET v=3", budget, {}, {}, &stop) == SQLITE_OK);
+    CHECK(stop.load());
+    CHECK_FALSE(query.execution().cancelled);
+    CHECK(query.execution().changes == 500);
+    REQUIRE(query.execute("SELECT id FROM t WHERE v=3", budget, {}) == SQLITE_OK);
+    CHECK(query.result()->count == 500);
+}
+
+TEST_CASE("Worker cancellation preserves the published snapshot and distinguishes VM limits")
+{
+    Fixture fixture;
+    fixture.create("CREATE TABLE t(id INTEGER PRIMARY KEY);"
+                   "WITH RECURSIVE n(x) AS (VALUES(1) UNION ALL SELECT x+1 FROM n WHERE x<1500) "
+                   "INSERT INTO t SELECT x FROM n");
+    ReadQuery query;
+    query.enableReload(true);
+    REQUIRE(query.open(fixture.path) == SQLITE_OK);
+    constexpr auto budget = QueryLimits::candidateBytes;
+    REQUIRE(query.execute("SELECT 42", budget, {}) == SQLITE_OK);
+    auto previous = query.result();
+    auto charge = query.bytes();
+    std::atomic_bool stop{false};
+    auto cancelDuringRender = [&](const ByteBuffer &, ByteBuffer &) {
+        stop = true;
+        return SQLITE_OK;
+    };
+    for (auto sql : {"SELECT 1", "SELECT id FROM t", "SELECT 1 UNION ALL SELECT count(*) FROM t a,t b"})
+    {
+        stop = false;
+        REQUIRE(query.execute(sql, budget, cancelDuringRender, {}, &stop) == SQLITE_INTERRUPT);
+        CHECK(query.execution().cancelled);
+        CHECK(query.execution().extended == (std::strstr(sql, "UNION") ? SQLITE_INTERRUPT : 0));
+        CHECK(query.result() == previous);
+        CHECK(query.bytes() == charge);
+        CHECK(query.position() == 1);
+    }
+    stop = false;
+    CHECK(query.execute("SELECT count(*) FROM t a,t b", budget, {}, {}, &stop) == SQLITE_INTERRUPT);
+    CHECK_FALSE(query.execution().cancelled);
+    CHECK(query.execution().engine);
+    CHECK(query.result() == previous);
+    stop = true;
+    CHECK(query.execute(" SELECT   2 ", budget, {}, {}, &stop) == SQLITE_INTERRUPT);
+    CHECK(query.execution().cancelled);
+    CHECK_FALSE(query.execution().engine);
+    CHECK(query.execution().code == 0);
+    CHECK(query.execution().sql == "SELECT 2");
+    CHECK(query.execute("SELECT 3", budget, {}) == SQLITE_OK);
+    CHECK_FALSE(query.execution().cancelled);
+}
+
 TEST_CASE("Confirmed SQL survives lost responses without re-executing mutations")
 {
     namespace fs = std::filesystem;
@@ -1407,6 +1499,104 @@ TEST_CASE("Confirmed SQL survives lost responses without re-executing mutations"
         return bytes;
     };
     protocol.configure({true, true, true});
+    {
+        start();
+        REQUIRE(protocol.read('H', 0, reply, length).is_success());
+        CHECK((reply[16] & 32) == 32);
+        open(0, Op::OpenCancel, std::string_view("\xc4\0books",7));
+        open(1, Op::OpenAsync, std::string_view("\xc6\0books",7));
+        auto cancel = [](ByteBuffer bytes) {
+            bytes.resize(32);
+            std::fill(bytes.begin()+20, bytes.end(), 0);
+            bytes[30] = 2;
+            return bytes;
+        };
+        auto peer = packet(1, Op::Execute, "SELECT 42");
+        REQUIRE(protocol.receive(peer).is_success());
+        CHECK(protocol.acknowledge(cancel(peer)).is_error());
+        auto update = packet(0, Op::Execute, "UPDATE t SET v=v+1");
+        REQUIRE(protocol.receive(update).is_success());
+        auto k = cancel(update);
+        for (unsigned i = 0; i < k.size(); ++i)
+        {
+            auto bad = k;
+            bad[i] ^= 1;
+            CHECK(protocol.acknowledge(bad).is_error());
+        }
+        CHECK(protocol.acknowledge(QueryProtocol::Bytes(k).first(31)).is_error());
+        REQUIRE(protocol.acknowledge(k).is_success());
+        REQUIRE(protocol.receive(update).is_success());
+        REQUIRE(protocol.acknowledge(k).is_success());
+        protocol.process(0);
+        protocol.deliver();
+        REQUIRE(protocol.read('U', 1, reply, length).is_success());
+        CHECK(reply[30] == 2);
+        confirm(peer);
+        REQUIRE(protocol.read('U', 0, reply, length).is_success());
+        CHECK(reply[30] == 1);
+        protocol.process(0);
+        protocol.deliver();
+        REQUIRE(protocol.read('U', 0, reply, length).is_success());
+        CHECK(reply[30] == 4);
+        CHECK(reply[31] == 5);
+        CHECK(reply[34] == 0);
+        CHECK(reply[60] == 3);
+        CHECK(value() == 5);
+        REQUIRE(protocol.acknowledge(k).is_success());
+        CHECK(protocol.read('Y', 0, reply, length).is_error());
+        confirm(update);
+        CHECK(protocol.acknowledge(k).is_error());
+        auto race = [&](std::string_view text, bool early, bool transaction) {
+            INFO(text);
+            auto bytes = packet(0, Op::Execute, text);
+            REQUIRE(protocol.receive(bytes).is_success());
+            CHECK(protocol.acknowledge(k).is_error());
+            auto request = cancel(bytes);
+            if (early)
+                REQUIRE(protocol.acknowledge(request).is_success());
+            protocol.process(0);
+            REQUIRE(protocol.acknowledge(request).is_success());
+            protocol.deliver();
+            REQUIRE(protocol.acknowledge(request).is_success());
+            REQUIRE(protocol.read('U', 0, reply, length).is_success());
+            CHECK(reply[30] == (early ? 4 : 2));
+            CHECK(reply[60] == (early ? 3 : 1));
+            CHECK(bool(reply[32] & 32) == transaction);
+            confirm(bytes);
+        };
+        race("BEGIN", true, false);
+        race("BEGIN", false, true);
+        race("UPDATE t SET v=v+1", false, true);
+        race("ROLLBACK", true, true);
+        race("COMMIT", true, true);
+        CHECK(value() == 5);
+        race("COMMIT", false, false);
+        CHECK(value() == 6);
+        race("BEGIN", false, true);
+        race("UPDATE t SET v=v+1", false, true);
+        race("ROLLBACK", false, false);
+        CHECK(value() == 6);
+        race("CREATE TABLE test_cancel(x)", true, false);
+        race("CREATE TABLE test_cancel(x)", false, false);
+        race("INSERT INTO test_cancel VALUES(1)", true, false);
+        CHECK(value("SELECT count(*) FROM test_cancel") == 0);
+        race("INSERT INTO test_cancel VALUES(1)", false, false);
+        CHECK(value("SELECT count(*) FROM test_cancel") == 1);
+        race("DROP TABLE test_cancel", false, false);
+        race("UPDATE t SET v=5", false, false);
+        auto pending = packet(0, Op::Execute, "SELECT 1");
+        REQUIRE(protocol.receive(pending).is_success());
+        REQUIRE(protocol.acknowledge(cancel(pending)).is_success());
+        REQUIRE(protocol.read('H', 0, reply, length).is_success());
+        std::copy_n(reply.begin()+4, 8, token.begin());
+        REQUIRE(protocol.receive(packet(8, Op::Start, std::string(8, 0))).is_success());
+        CHECK(protocol.acknowledge(cancel(pending)).is_error());
+        protocol.process(0);
+        protocol.deliver();
+        protocol.process(0);
+        protocol.deliver();
+        CHECK(protocol.acknowledge(cancel(pending)).is_error());
+    }
     {
         start();
         REQUIRE(protocol.read('H', 0, reply, length).is_success());

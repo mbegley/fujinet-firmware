@@ -1,6 +1,7 @@
 #pragma once
 
 #include "ResultSnapshot.h"
+#include <atomic>
 #include <chrono>
 #include <functional>
 #include <optional>
@@ -45,7 +46,7 @@ public:
         std::optional<uint16_t> saved;
         std::vector<Detail> details;
         unsigned detected = 0;
-        bool validated = false, uncertain = false;
+        bool validated = false, uncertain = false, cancelled = false;
         void report(unsigned row, unsigned column, const char *symbol, const char *message);
     };
     int open(const std::string &path, Access access = Access::ReadOnly);
@@ -61,7 +62,8 @@ public:
     void enableReload(bool enabled) { _reload = enabled; }
     void enableSave(bool enabled) { _save = enabled; }
     int save(uint16_t position, size_t budget, const Renderer &render, bool &changed);
-    int execute(const std::string &sql, size_t budget, Renderer render, const Bindings &values = {});
+    int execute(const std::string &sql, size_t budget, Renderer render, const Bindings &values = {},
+                const std::atomic_bool *cancel = nullptr);
     ResultSnapshot *result() { return _result.get(); }
     void replaceRow(ByteBuffer row) { _row = std::move(row); }
     const ResultSnapshot *result() const { return _result.get(); }
@@ -80,7 +82,8 @@ private:
     std::optional<int64_t> _insert;
     static int authorize(void *, int, const char *, const char *, const char *, const char *);
     void captureError(int code);
-    int run(const std::string &, size_t, const Renderer &, const Bindings &);
+    struct Control;
+    int run(const std::string &, size_t, const Renderer &, const Bindings &, Control &);
     static int progress(void *context);
     sqlite3 *_connection = nullptr;
     std::unique_ptr<ResultSnapshot> _result;

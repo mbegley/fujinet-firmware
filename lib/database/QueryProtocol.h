@@ -4,6 +4,7 @@
 #include "QueryEdits.h"
 #include "DatabaseCatalog.h"
 #include <array>
+#include <atomic>
 #include <span>
 
 class QueryProtocol
@@ -14,7 +15,7 @@ public:
     using Frame = std::array<uint8_t, 256>;
     using Token = std::array<uint8_t, 8>;
     enum class Operation : uint8_t { Start = 1, Open, Close, Execute, Position = 7, Append = 8, Abandon, OpenConfirmed, ValuePart, Value, OpenSave, OpenReload,
-                                     OpenBind, BindPart, BindFinal, ClearBinds, OpenRaw, OpenStream, StreamPart, OpenBinary, OpenAsync,
+                                     OpenBind, BindPart, BindFinal, ClearBinds, OpenRaw, OpenStream, StreamPart, OpenBinary, OpenAsync, OpenCancel,
                                      Field = 65, Name, Fields, List, Meta, Config, Guard, Bind = 74, Edit, EditFields, Revert, Save, SaveAll, Reload, Raw, Seek = 83, StreamWrite = 85, WriteChunk, Finish = 87 };
     struct Header
     {
@@ -75,6 +76,7 @@ private:
         bool confirmedClient = false, diagnostics = false, errorsOnly = false;
         bool reload = false, saving = false, acceptedSave = false, discovery = false, editing = false, poisoned = false;
         QueryEdits edit;
+        bool cancelEnabled = false;
         bool binding = false, rawEnabled = false, streamEnabled = false, binaryEnabled = false, asyncEnabled = false;
         static constexpr size_t rawCharge = 48 * 1024;
         Header pin{};
@@ -105,6 +107,9 @@ private:
         Status status{};
         Clock::time_point expiry = Clock::time_point::max();
         bool busy = false, open = false, expired = false;
+        // Freeze eligibility at acceptance. Only the cancel flag changes while busy.
+        bool cancellable = false;
+        std::atomic_bool cancelRequested{false};
         void touch();
         void clear();
     };

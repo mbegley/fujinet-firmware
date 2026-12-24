@@ -351,21 +351,49 @@ int ReadQuery::open(const std::string &path, Access access)
     return SQLITE_OK;
 }
 
+struct ReadQuery::Control
+{
+    ReadQuery &query;
+    const std::atomic_bool *cancel;
+    sqlite3_stmt *write = nullptr;
+    bool interrupted = false;
+
+    bool cancellationPoint()
+    {
+        if (!cancel || !cancel->load())
+            return false;
+        interrupted = true;
+        return true;
+    }
+
+    static int check(void *context)
+    {
+        auto &control = *static_cast<Control *>(context);
+        // SQLite can run the last progress callback after the VM has committed.
+        if (control.write && !sqlite3_stmt_busy(control.write))
+            return 0;
+        return progress(&control.query) || control.cancellationPoint();
+    }
+};
+
 int ReadQuery::progress(void *context)
 {
     auto &query = *static_cast<ReadQuery *>(context);
     return ++query._ticks >= 20000 || std::chrono::steady_clock::now() >= query._deadline;
 }
 
-int ReadQuery::execute(const std::string &sql, size_t budget, Renderer render, const Bindings &values)
+int ReadQuery::execute(const std::string &sql, size_t budget, Renderer render, const Bindings &values,
+                       const std::atomic_bool *cancel)
 {
     auto start = std::chrono::steady_clock::now();
     _execution = {};
     _insert.reset();
     _action = 0;
-    int code = run(sql, budget, render, values);
-    _execution.code = code & 255;
-    if (code != SQLITE_OK && (!_execution.engine || code == SQLITE_AUTH ||
+    Control control{*this, cancel};
+    int code = run(sql, budget, render, values, control);
+    _execution.cancelled = control.interrupted && code == SQLITE_INTERRUPT;
+    _execution.code = _execution.cancelled && !_execution.engine ? 0 : code & 255;
+    if (!_execution.cancelled && code != SQLITE_OK && (!_execution.engine || code == SQLITE_AUTH ||
         code == SQLITE_READONLY || code == SQLITE_TOOBIG))
         _execution.rejected = true;
     _execution.micros = std::chrono::duration_cast<std::chrono::microseconds>(
@@ -492,7 +520,8 @@ int bindStatement(sqlite3_stmt *stmt, const ReadQuery::Bindings &values)
 }
 }
 
-int ReadQuery::run(const std::string &sql, size_t budget, const Renderer &render, const Bindings &values)
+int ReadQuery::run(const std::string &sql, size_t budget, const Renderer &render, const Bindings &values,
+                   Control &control)
 {
     if (_reload)
     {
@@ -532,9 +561,11 @@ int ReadQuery::run(const std::string &sql, size_t budget, const Renderer &render
                 return SQLITE_AUTH;
         }
     }
+    if (control.cancellationPoint())
+        return SQLITE_INTERRUPT;
     _ticks = 0;
     _deadline = std::chrono::steady_clock::now() + std::chrono::seconds(2);
-    sqlite3_progress_handler(_connection, 100, progress, this);
+    sqlite3_progress_handler(_connection, 100, Control::check, &control);
     sqlite3_stmt *statement = nullptr;
     const char *tail = nullptr;
     constexpr unsigned flags = SQLITE_PREPARE_NO_VTAB;
@@ -563,11 +594,15 @@ int ReadQuery::run(const std::string &sql, size_t budget, const Renderer &render
         code = SQLITE_BUSY;
     if (code == SQLITE_OK && _action && _binding)
         code = bindStatement(statement,values);
+    if (code == SQLITE_OK && control.cancellationPoint())
+        code = SQLITE_INTERRUPT;
     if (code != SQLITE_OK || _action)
     {
         if (code == SQLITE_OK)
         {
+            control.write = statement;
             code = sqlite3_step(statement);
+            control.write = nullptr;
             captureError(code);
         }
         int finish = sqlite3_finalize(statement);
@@ -615,6 +650,8 @@ int ReadQuery::run(const std::string &sql, size_t budget, const Renderer &render
     if (code == SQLITE_OK)
         budget -= origin;
     ByteBuffer row, first, scratch;
+    if (code == SQLITE_OK && control.cancellationPoint())
+        code = SQLITE_INTERRUPT;
     // The first step can reprepare on schema change, even for an empty result.
     if (code == SQLITE_OK)
     {
@@ -636,6 +673,11 @@ int ReadQuery::run(const std::string &sql, size_t budget, const Renderer &render
     }
     while (code == SQLITE_ROW)
     {
+        if (control.cancellationPoint())
+        {
+            code = SQLITE_INTERRUPT;
+            break;
+        }
         row.clear();
         if (candidate->count >= _limits.rows)
         {
@@ -684,6 +726,8 @@ int ReadQuery::run(const std::string &sql, size_t budget, const Renderer &render
         candidate->originBindings = values;
         candidate->originSql = sql;
     }
+    if (control.cancellationPoint())
+        return SQLITE_INTERRUPT;
     _position = candidate->count ? 1 : 0;
     _row.swap(first);
     _result.swap(candidate);

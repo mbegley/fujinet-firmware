@@ -603,7 +603,10 @@ Error discover(uint8_t category, uint8_t property, std::string_view suffix, Reso
     constexpr unsigned streams[] = {0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,20,21,22,23,24,25,26,27,28,29,30,31,32,33,34,36,37,38,39,40,44,45,46,47};
     constexpr unsigned binary[] = {0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,20,21,22,23,24,25,26,27,28,29,30,31,32,33,34,35,36,37,38,39,40,44,45,46,47};
     constexpr unsigned asyncFeatures[] = {0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,20,21,22,23,24,25,26,27,28,29,30,31,32,33,34,35,36,37,38,39,40,41,42,44,45,46,47};
-    if (r.asyncEnabled)
+    constexpr unsigned cancelFeatures[] = {0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,20,21,22,23,24,25,26,27,28,29,30,31,32,33,34,35,36,37,38,39,40,41,42,43,44,45,46,47};
+    if (r.cancelEnabled)
+        supported = cancelFeatures;
+    else if (r.asyncEnabled)
         supported = asyncFeatures;
     else if (r.binary)
         supported = binary;
@@ -698,6 +701,8 @@ Error diagnostics(uint8_t category, uint8_t property, std::string_view suffix,
     auto unknown = [&]() { return scalar(response, "\\N"); };
     auto number = [&](int64_t value) { return scalar(response, std::to_string(value)); };
     auto sql = outcome == 2 ? failure(execution) : Diagnostic{};
+    if (outcome == 3)
+        sql = {144, "CANCELLED", "SQL execution cancelled.", execution.extended};
     if (category == 4)
     {
         if (!property || (!saving && property == 6) || property > 9)
@@ -706,7 +711,7 @@ Error diagnostics(uint8_t category, uint8_t property, std::string_view suffix,
             return Error::Request;
         if (property == 7)
             return number(outcome);
-        if (outcome != 1 && outcome != 2)
+        if (outcome < 1 || outcome > 3)
             return unknown();
         switch (property)
         {

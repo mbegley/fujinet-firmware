@@ -91,12 +91,21 @@ byte of a confirmed OPEN followed by NUL and the name. This bit grants no
 permission. The catalog accepts LIST DATABASES, CREATE DATABASE name and
 DROP DATABASE name CONFIRM name. Read-only system discovery uses META 7 and 8.
 
-Writable hosts must confirm each terminal EXECUTE using K before sending
-another operation on that slot. Retry only identical bytes under the original
+T23 and T24 support asynchronous direct SQL on ordinary slots with flag 4.
+Confirm each async terminal and each writable EXECUTE with K action 1 before
+sending another operation on that slot. T24 adds cooperative cancellation
+(feature 43). Send K action 2 with the same 20-byte identity and zero padding.
+It requests a stop without acknowledging the result. A completed statement
+can win. Check U for the actual outcome and transaction state before confirming.
+Cancelled SQL reports state 4, service error 5 and outcome 3. An interrupted
+write can roll back an entire transaction. A cancelled read preserves the old
+snapshot. The single worker can delay cancellation behind another slot.
+
+Retry only identical bytes under the original
 identity. Unrecoverable confirmation loss requires independent reconciliation.
 The replay cache is volatile. Reset can race a commit. CLOSE and expiry release
 uncommitted transactions without committing them. Only row results replace a
-snapshot. Use a fresh SELECT to see changes. No RETURNING, batches or bindings.
+snapshot. Use a fresh SELECT to see changes. No RETURNING or batches.
 
 Discovery and request exchange use H/T/U/Y/K. The service worker owns the query
 connections and typed snapshots. Each slot publishes one row at a time,
