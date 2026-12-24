@@ -501,7 +501,10 @@ Error discover(uint8_t category, uint8_t property, std::string_view suffix, Reso
     constexpr unsigned reloads[] = {0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,20,21,22,23,24,25,26,27,28,29,30,31,44,45,47};
     constexpr unsigned bindings[] = {0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,20,21,22,23,24,25,26,27,28,29,30,31,32,33,34,44,45,47};
     constexpr unsigned raw[] = {0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,20,21,22,23,24,25,26,27,28,29,30,31,32,33,34,36,37,38,44,45,46,47};
-    if (r.raw)
+    constexpr unsigned streams[] = {0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,20,21,22,23,24,25,26,27,28,29,30,31,32,33,34,36,37,38,39,40,44,45,46,47};
+    if (r.stream)
+        supported = streams;
+    else if (r.raw)
         supported = raw;
     else if (r.binding)
         supported = bindings;

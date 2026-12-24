@@ -151,6 +151,61 @@ void QueryEdits::begin(uint16_t position, QueryProjection targets)
     _values.clear();
 }
 
+QueryEdits::Result QueryEdits::beginStream(ReadQuery &query, QueryProjection targets, uint8_t tag, bool append)
+{
+    if (active() || !query.result() || !query.position() || targets.order.size() != 1 ||
+        (tag != 'T' && tag != 'B'))
+        return Result::Invalid;
+    ByteBuffer current;
+    if (query.result()->effective(query.position(), current).is_error())
+        return Result::Storage;
+    auto field = cell(current, targets.order.front());
+    if (field.empty() || field.size() > 3+4096)
+        return Result::Storage;
+    if (append && field.front() != tag)
+        return Result::Invalid;
+
+    begin(query.position(), std::move(targets));
+    auto &value = _values.emplace_back();
+    value.reserve(3+4096);
+    if (append)
+        value.assign(field.begin(), field.end());
+    else
+        value.assign({tag, 0, 0});
+    _stream = true;
+    return Result::Pending;
+}
+
+QueryEdits::Result QueryEdits::beginWindow(uint16_t length)
+{
+    if (!streaming() || _expected || !length)
+        return Result::Invalid;
+    if (offset()+length > 4096)
+        return Result::Limit;
+    _expected = length;
+    return Result::Pending;
+}
+
+QueryEdits::Result QueryEdits::appendFragment(std::string_view bytes)
+{
+    if (!streaming() || bytes.empty() || bytes.size() > _expected)
+        return Result::Invalid;
+    auto &value = _values.front();
+    value.insert(value.end(), bytes.begin(), bytes.end());
+    _expected -= bytes.size();
+    return Result::Pending;
+}
+
+QueryEdits::Result QueryEdits::finishStream(ReadQuery &query, const ReadQuery::Renderer &render)
+{
+    if (!streaming() || _expected || _position != query.position())
+        return Result::Invalid;
+    u16le_t length{};
+    length = offset();
+    std::memcpy(_values.front().data()+1, &length, sizeof(length));
+    return apply(query, render, 0);
+}
+
 QueryEdits::Result QueryEdits::value(ReadQuery &query, std::string_view input, const ReadQuery::Renderer &render)
 {
     if (!active() || !remaining() || _position != query.position())

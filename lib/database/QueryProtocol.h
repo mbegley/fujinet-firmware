@@ -14,8 +14,8 @@ public:
     using Frame = std::array<uint8_t, 256>;
     using Token = std::array<uint8_t, 8>;
     enum class Operation : uint8_t { Start = 1, Open, Close, Execute, Position = 7, Append = 8, Abandon, OpenConfirmed, ValuePart, Value, OpenSave, OpenReload,
-                                     OpenBind, BindPart, BindFinal, ClearBinds, OpenRaw,
-                                     Field = 65, Name, Fields, List, Meta, Config, Guard, Bind = 74, Edit, EditFields, Revert, Save, SaveAll, Reload, Raw, Seek = 83, Finish = 87 };
+                                     OpenBind, BindPart, BindFinal, ClearBinds, OpenRaw, OpenStream, StreamPart,
+                                     Field = 65, Name, Fields, List, Meta, Config, Guard, Bind = 74, Edit, EditFields, Revert, Save, SaveAll, Reload, Raw, Seek = 83, StreamWrite = 85, WriteChunk, Finish = 87 };
     struct Header
     {
         uint8_t major = 2, minor = 0, slot = 0;
@@ -75,7 +75,7 @@ private:
         bool confirmedClient = false, diagnostics = false, errorsOnly = false;
         bool reload = false, saving = false, acceptedSave = false, discovery = false, editing = false, poisoned = false;
         QueryEdits edit;
-        bool binding = false, rawEnabled = false;
+        bool binding = false, rawEnabled = false, streamEnabled = false;
         static constexpr size_t rawCharge = 48 * 1024;
         Header pin{};
         ByteBuffer raw;

@@ -11,7 +11,8 @@ using Op = QueryProtocol::Operation;
 
 bool opening(Op op)
 {
-    return op == Op::Open || op == Op::OpenConfirmed || op == Op::OpenSave || op == Op::OpenReload || op == Op::OpenBind || op == Op::OpenRaw;
+    return op == Op::Open || op == Op::OpenConfirmed || op == Op::OpenSave || op == Op::OpenReload || op == Op::OpenBind ||
+           op == Op::OpenRaw || op == Op::OpenStream;
 }
 
 bool executing(Op op)
@@ -111,7 +112,7 @@ void QueryProtocol::Channel::clear()
     edit.clear();
     ReadQuery::Bindings{}.swap(values);
     bindIndex = 0;
-    rawEnabled = false;
+    streamEnabled = rawEnabled = false;
     rawRow = 0;
     ByteBuffer{}.swap(raw);
     binding = reload = saving = editing = poisoned = false;
@@ -220,6 +221,7 @@ success_is_true QueryProtocol::read(char command, uint16_t aux, Frame &frame, si
         frame[13] = 255;
         frame[14] = 255;
         frame[15] = 255;
+        frame[16] = 3;
         frame[20] = control;
         u16le_t maximum{};
         maximum = frame.size();
@@ -369,6 +371,40 @@ QueryProtocol::Error QueryProtocol::perform(Channel &channel, size_t budget)
     if (channel.rawRow && op != Operation::Meta && op != Operation::Seek &&
         op != Operation::Finish && op != Operation::Abandon && op != Operation::Close)
         return Error::Busy;
+    if (channel.edit.streaming() && op != Operation::Close && op != Operation::Abandon)
+    {
+        if (channel.poisoned)
+            return Error::Busy;
+        if (op != Operation::StreamPart && op != Operation::WriteChunk && op != Operation::Finish)
+            return Error::Busy;
+        if (channel.request.offset != channel.edit.offset())
+        {
+            channel.poisoned = true;
+            return Error::Request;
+        }
+        if (op == Operation::Finish)
+            return editCommand(channel, body, budget);
+        using State = QueryEdits::Result;
+        if (op == Operation::WriteChunk)
+        {
+            u16le_t length{};
+            if (body.size() != sizeof(length))
+                return Error::Request;
+            std::memcpy(&length, body.data(), sizeof(length));
+            if (!length)
+                return Error::Request;
+            auto state = channel.edit.beginWindow(length);
+            if (state == State::Limit)
+                return Error::Limit;
+            return state == State::Pending ? Error::None : Error::Busy;
+        }
+        if (channel.edit.appendFragment(body) != State::Pending)
+        {
+            channel.poisoned = true;
+            return Error::InvalidValue;
+        }
+        return Error::None;
+    }
     if (op == Operation::BindPart || op == Operation::BindFinal)
         return bindCommand(channel, body, budget);
     if (channel.bindIndex && op != Operation::Abandon && op != Operation::Close)
@@ -399,15 +435,18 @@ QueryProtocol::Error QueryProtocol::perform(Channel &channel, size_t budget)
         channel.completed.echo = channel.request.session;
         channel.completed.header.session = freshToken();
         return Error::None;
+    case Operation::OpenStream:
     case Operation::OpenRaw:
     case Operation::OpenBind:
     case Operation::OpenReload:
     case Operation::OpenSave:
     case Operation::OpenConfirmed:
     case Operation::Open:
-        if ((op == Operation::OpenReload || op == Operation::OpenBind || op == Operation::OpenRaw) && budget < Channel::provenance)
+        if ((op == Operation::OpenReload || op == Operation::OpenBind || op == Operation::OpenRaw ||
+             op == Operation::OpenStream) && budget < Channel::provenance)
             return Error::Limit;
-        channel.rawEnabled = op == Operation::OpenRaw;
+        channel.streamEnabled = op == Operation::OpenStream;
+        channel.rawEnabled = channel.streamEnabled || op == Operation::OpenRaw;
         channel.binding = channel.rawEnabled || op == Operation::OpenBind;
         channel.query.enableBinding(channel.binding);
         channel.reload = channel.binding || op == Operation::OpenReload;
@@ -492,6 +531,7 @@ QueryProtocol::Error QueryProtocol::perform(Channel &channel, size_t budget)
         if (channel.dirty())
             return Error::Dirty;
         return channel.query.transaction() || !channel.prefix.empty() ? Error::Busy : Error::None;
+    case Operation::StreamWrite:
     case Operation::Edit:
     case Operation::EditFields:
     case Operation::Revert:
@@ -689,7 +729,8 @@ void QueryProtocol::process(size_t legacyBytes)
     else if (op == Operation::Execute || (op == Operation::Reload && channel.reload))
     {
         const auto &attempt = channel.query.execution();
-        bool rejected = channel.rawRow || error == Error::Parameter || error == Error::Request || channel.bindIndex ||
+        bool rejected = channel.edit.streaming() || channel.rawRow || channel.bindIndex ||
+                        error == Error::Parameter || error == Error::Request ||
                         channel.errorsOnly || channel.database.starts_with("@") ||
                         (op == Operation::Reload && !completed.sqlite) || attempt.rejected || !attempt.code;
         if (channel.diagnostics && error != Error::None && error != Error::Storage && rejected)
@@ -716,7 +757,7 @@ void QueryProtocol::process(size_t legacyBytes)
         completed.sqlite = channel.sqlCode;
     if (op != Operation::Meta)
         channel.issue = issue;
-    header.offset = channel.prefix.size();
+    header.offset = channel.edit.streaming() ? channel.edit.offset() : channel.prefix.size();
     header.size = 32;
     bool transaction = channel.query.transaction();
     bool pendingInput = channel.bindIndex || !channel.prefix.empty() || channel.edit.active() || channel.poisoned;
@@ -985,7 +1026,8 @@ QueryProtocol::Error QueryProtocol::inspect(Channel &channel, std::string_view b
         uint64_t minutes = channel.query.transaction() ? _uploadMinutes : _cleanMinutes;
         resultCode = QueryText::discover(category, property, suffix,
             {active, used, result ? result->used : 0, minutes*60000, channel.database == "@system", _handler,
-             channel.editing, channel.saving, result ? result->editBytes : 0, channel.reload, channel.binding, channel.rawEnabled}, response);
+             channel.editing, channel.saving, result ? result->editBytes : 0, channel.reload, channel.binding,
+             channel.rawEnabled, channel.streamEnabled}, response);
     }
     else if (channel.reload && ((category == 1 && (property == 10 || property == 12)) ||
                                 (category == 4 && property == 10)))
@@ -1196,7 +1238,8 @@ QueryProtocol::Error QueryProtocol::editCommand(Channel &channel, std::string_vi
     auto op = channel.request.operation;
     bool value = op == Operation::ValuePart || op == Operation::Value;
     auto result = channel.query.result();
-    if (!channel.editing || channel.database.starts_with("@"))
+    bool stream = op == Operation::StreamWrite;
+    if (!channel.editing || (stream && !channel.streamEnabled) || channel.database.starts_with("@"))
     {
         if (channel.upload == Operation::List)
             channel.prefix.clear();
@@ -1217,7 +1260,20 @@ QueryProtocol::Error QueryProtocol::editCommand(Channel &channel, std::string_vi
     using State = QueryEdits::Result;
     State state;
     bool suppress = false;
-    if (value)
+    if (op == Operation::Finish)
+    {
+        if (!body.empty())
+            return Error::Request;
+        state = channel.edit.finishStream(channel.query, render);
+        if (state == State::Invalid)
+            return Error::Busy;
+        if (state != State::Changed && state != State::Unchanged)
+        {
+            channel.poisoned = true;
+            return state == State::Storage ? Error::Spool : Error::Limit;
+        }
+    }
+    else if (value)
     {
         if (!channel.edit.active() || channel.poisoned)
             return Error::Busy;
@@ -1271,7 +1327,7 @@ QueryProtocol::Error QueryProtocol::editCommand(Channel &channel, std::string_vi
         }
         else
         {
-            if (action != (op == Operation::Revert ? 1 : 0))
+            if (!stream && action != (op == Operation::Revert ? 1 : 0))
                 return Error::Request;
             using Lookup = QueryProjection::Error;
             switch (targets.resolve(*result, list, op == Operation::Edit))
@@ -1282,7 +1338,7 @@ QueryProtocol::Error QueryProtocol::editCommand(Channel &channel, std::string_vi
             case Lookup::Syntax: return Error::Request;
             case Lookup::None: break;
             }
-            if (op == Operation::Revert && targets.order.size() != 1)
+            if ((stream || op == Operation::Revert) && targets.order.size() != 1)
                 return Error::Request;
         }
         if (op == Operation::Revert)
@@ -1291,6 +1347,17 @@ QueryProtocol::Error QueryProtocol::editCommand(Channel &channel, std::string_vi
         {
             if (!channel.dirty() && budget < ResultSnapshot::editLimit)
                 return Error::Limit;
+            if (stream)
+            {
+                uint8_t mode = body[4], type = body[5];
+                if ((mode != 1 && mode != 2) || (type != 3 && type != 4))
+                    return Error::Request;
+                state = channel.edit.beginStream(channel.query, std::move(targets),
+                                                 type == 3 ? 'T' : 'B', mode == 2);
+                if (state == State::Storage)
+                    return Error::Spool;
+                return state == State::Pending ? Error::None : Error::InvalidValue;
+            }
             channel.edit.begin(position, std::move(targets));
             state = State::Pending;
         }

@@ -1409,6 +1409,68 @@ TEST_CASE("Confirmed SQL survives lost responses without re-executing mutations"
     protocol.configure({true, true, true});
     {
         start();
+        const std::string_view books("\xc2\0books",7);
+        const std::string_view append("\1\0\0\0\2\3",6);
+        const std::string_view replace("\1\0\0\0\1\4",6);
+        const std::string_view one("\1\0",2);
+        open(0, Op::OpenRaw, books);
+        run(packet(0, Op::StreamWrite, append), 12);
+        run(packet(0, Op::Close, ""));
+        open(0, Op::OpenStream, books);
+        run(packet(0, Op::Execute, "SELECT 'old' AS v"));
+        auto target = [&] { run(packet(0, Op::List, "#1")); };
+        target();
+        auto over = packet(0, Op::StreamWrite, append);
+        REQUIRE(protocol.receive(over).is_success());
+        protocol.process(6*1024*1024);
+        protocol.deliver();
+        REQUIRE(protocol.read('U', 0, reply, length).is_success());
+        CHECK(reply[31] == 4);
+        target();
+        run(packet(0, Op::StreamWrite, append));
+        CHECK(reply[20] == 3);
+        CHECK((reply[32] & 16) == 0);
+        run(packet(0, Op::Save, ""), 7);
+        run(packet(0, Op::Execute, "SELECT 1"), 7);
+        run(packet(0, Op::WriteChunk, one, 3));
+        run(packet(0, Op::Finish, "", 3), 7);
+        run(packet(0, Op::StreamPart, "!", 3));
+        CHECK(reply[20] == 4);
+        REQUIRE(protocol.read('Y', 0, reply, length).is_success());
+        CHECK(reply[28] == 4);
+        run(packet(0, Op::Finish, "", 4));
+        CHECK((reply[32] & 8) != 0);
+        REQUIRE(protocol.read('Y', 0, reply, length).is_success());
+        CHECK(std::string(reply.begin()+32,reply.begin()+36) == "old!");
+        for (unsigned off : {0,1})
+        {
+            target();
+            run(packet(0, Op::StreamWrite, replace));
+            run(packet(0, Op::WriteChunk, one));
+            auto stale = packet(0, Op::StreamPart, "ab", off);
+            stale[12]++;
+            REQUIRE(protocol.receive(stale).is_error());
+            stale[12]--;
+            run(stale, off ? 1 : 17);
+            run(packet(0, Op::Finish, ""), 7);
+            run(packet(0, Op::Abandon, ""));
+            CHECK((reply[32] & 8) != 0);
+        }
+        target();
+        run(packet(0, Op::StreamWrite, append));
+        CHECK(reply[20] == 4);
+        protocol.expire();
+        protocol.clearExpired();
+        CHECK(protocol.read('Y', 0, reply, length).is_error());
+        open(0, Op::OpenStream, books);
+        run(packet(0, Op::Execute, "SELECT NULL"));
+        target();
+        run(packet(0, Op::StreamWrite, replace));
+        start();
+        CHECK(protocol.read('Y', 0, reply, length).is_error());
+    }
+    {
+        start();
         const std::string_view books("\xc0\0books",7);
         const std::string_view field("\1\0\1\0\0\0\0",7);
         open(0, Op::OpenBind, books);
