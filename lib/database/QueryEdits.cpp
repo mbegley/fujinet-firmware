@@ -160,14 +160,14 @@ QueryEdits::Result QueryEdits::beginStream(ReadQuery &query, QueryProjection tar
     if (query.result()->effective(query.position(), current).is_error())
         return Result::Storage;
     auto field = cell(current, targets.order.front());
-    if (field.empty() || field.size() > 3+4096)
+    if (field.empty() || field.size() > 3+QueryLimits::fieldBytes)
         return Result::Storage;
     if (append && field.front() != tag)
         return Result::Invalid;
 
     begin(query.position(), std::move(targets));
     auto &value = _values.emplace_back();
-    value.reserve(3+4096);
+    value.reserve(3+QueryLimits::fieldBytes);
     if (append)
         value.assign(field.begin(), field.end());
     else
@@ -180,7 +180,7 @@ QueryEdits::Result QueryEdits::beginWindow(uint16_t length)
 {
     if (!streaming() || _expected || !length)
         return Result::Invalid;
-    if (offset()+length > 4096)
+    if (offset()+length > QueryLimits::fieldBytes)
         return Result::Limit;
     _expected = length;
     return Result::Pending;
@@ -223,7 +223,7 @@ QueryEdits::Result QueryEdits::value(ReadQuery &query, std::string_view input, c
     size_t total = value.size();
     for (const auto &other : _values)
         total += other.size();
-    if (total > ResultSnapshot::maxRow+48)
+    if (total > ResultSnapshot::maxRow+3*QueryLimits::maxEditTargets)
         return Result::Limit;
     _values.emplace_back(value.begin(), value.end());
     return remaining() ? Result::Pending : apply(query, render, 0);
@@ -256,7 +256,7 @@ QueryEdits::Result QueryEdits::apply(ReadQuery &query, const ReadQuery::Renderer
     }
     if (result.readRow(_position, baseline).is_error() || result.effective(_position, current).is_error())
         return Result::Storage;
-    candidate.reserve(ResultSnapshot::maxRow+48);
+    candidate.reserve(ResultSnapshot::maxRow+3U*result.columns);
     for (unsigned i = 0; i < result.columns; ++i)
     {
         auto part = cell(current, i);

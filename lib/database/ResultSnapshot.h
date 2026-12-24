@@ -38,7 +38,8 @@ public:
     static constexpr size_t bindCharge = 4608;
     Bindings originBindings;
     std::string originSql;
-    std::array<unsigned, 16> owner{};
+    static constexpr unsigned maxQueryColumns = 32;
+    std::array<unsigned, maxQueryColumns> owner{};
     std::vector<std::string> fields;
     std::string name, database;
     uint16_t handle = 0, count = 0, index = 0, columns = 0;

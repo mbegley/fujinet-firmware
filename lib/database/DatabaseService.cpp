@@ -298,22 +298,32 @@ void DatabaseService::configureQuery(const char *path, const char *root)
     std::lock_guard lock(_mutex);
     if (!_query && queryEnabled(path))
     {
+        auto archive = std::getenv("FUJINET_QUERY_ARCHIVE_DB");
+        if (_console)
+        {
+            _console->catalog().protect(_path);
+            if (archive)
+                _console->catalog().protect(archive);
+        }
+        auto limits = QueryLimits::parse(std::getenv("FUJINET_QUERY_MAX_ROWS"),
+                                         std::getenv("FUJINET_QUERY_MAX_COLUMNS"));
+        if (!limits)
+        {
+            std::fprintf(stderr, "Q disabled: invalid FUJINET_QUERY_MAX_ROWS or FUJINET_QUERY_MAX_COLUMNS\n");
+            return;
+        }
         const char *writes = std::getenv("FUJINET_QUERY_WRITES");
         auto access = writes && std::string_view(writes) == "disposable"
             ? ReadQuery::Access::Disposable : ReadQuery::Access::ReadOnly;
         _query = std::make_unique<QueryProtocol>(path ? path : "", root,
-            path && *path ? std::getenv("FUJINET_QUERY_ARCHIVE_DB") : nullptr, access);
+            path && *path ? archive : nullptr, access, *limits);
         _query->configure(permissions());
         _query->catalog().protect(_path);
-        auto archive = std::getenv("FUJINET_QUERY_ARCHIVE_DB");
         if (archive && (!path || !*path))
             _query->catalog().protect(archive);
         if (_console)
         {
             // Both callbacks run on the sole database worker, including the subsequent unlink.
-            _console->catalog().protect(_path);
-            if (archive)
-                _console->catalog().protect(archive);
             _console->catalog().peerOwns = [this](auto name) { return _query->owns(name); };
             _query->catalog().peerOwns = [this](auto name) { return _console->owns(name); };
         }

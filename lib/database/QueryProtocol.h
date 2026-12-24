@@ -28,7 +28,7 @@ public:
     static_assert(sizeof(Header) == 32);
 
     explicit QueryProtocol(const char *path, const char *root, const char *archive = nullptr,
-                           ReadQuery::Access access = ReadQuery::Access::ReadOnly);
+                           ReadQuery::Access access = ReadQuery::Access::ReadOnly, QueryLimits limits = {});
     struct Permissions
     {
         bool managed = false, administer = false, writable = false;
@@ -109,6 +109,7 @@ private:
         void clear();
     };
     std::array<QueryText::Diagnostic, control> _failedOpen{};
+    const QueryLimits _limits;
     uint16_t _cleanMinutes, _uploadMinutes;
     Error inspect(Channel &channel, std::string_view body, size_t budget);
     Error select(Channel &channel, std::string_view body);

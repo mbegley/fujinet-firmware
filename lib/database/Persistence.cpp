@@ -245,8 +245,8 @@ int persist(sqlite3 *db, const ResultSnapshot &r, unsigned source, int64_t key, 
         return SQLITE_NOTFOUND;
     if (write.changes.empty())
         return SQLITE_OK;
-    // An internal update can bind all 16 columns plus the captured key.
-    int limit = sqlite3_limit(db, SQLITE_LIMIT_VARIABLE_NUMBER, 17);
+    // Only this internal UPDATE binds the changed columns plus a captured key.
+    int limit = sqlite3_limit(db, SQLITE_LIMIT_VARIABLE_NUMBER, static_cast<int>(write.changes.size())+1);
     auto update = prepare(db, "UPDATE OR ABORT " + target + " SET " + assignments + where);
     sqlite3_limit(db, SQLITE_LIMIT_VARIABLE_NUMBER, limit);
     if (!update)

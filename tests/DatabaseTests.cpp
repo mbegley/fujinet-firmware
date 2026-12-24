@@ -2266,3 +2266,99 @@ TEST_CASE("Discovery distinguishes supported features, permissions, limits and u
     CHECK(QueryText::discover(7,13,"",data,out) == Error::Unsupported);
     CHECK(QueryText::discover(7,17,"",data,out) == Error::Unsupported);
 }
+
+TEST_CASE("Query policy validates startup settings and preserves earlier snapshots at limits")
+{
+    auto defaults = QueryLimits::parse(nullptr, nullptr);
+    REQUIRE(defaults);
+    CHECK(defaults->rows == 4096);
+    CHECK(defaults->columns == 16);
+    for (auto invalid : {"", "0", "-1", "+1", " 1", "2 ", "4x", "999999999999999999999999"})
+    {
+        CHECK_FALSE(QueryLimits::parse(invalid, nullptr));
+        CHECK_FALSE(QueryLimits::parse(nullptr, invalid));
+    }
+    CHECK_FALSE(QueryLimits::parse("32769", nullptr));
+    CHECK_FALSE(QueryLimits::parse(nullptr, "33"));
+    REQUIRE(QueryLimits::parse("1", "1"));
+    Fixture fixture;
+    fixture.create("CREATE TABLE t(id INTEGER PRIMARY KEY,v TEXT);"
+                   "WITH RECURSIVE s(n) AS (VALUES(1) UNION ALL SELECT n+1 FROM s WHERE n<32769)"
+                   " INSERT INTO t SELECT n,'x' FROM s;");
+    auto csv = [](const auto &typed, auto &row) { return QueryText::render(typed, row, {}, false); };
+    for (auto limits : {QueryLimits{3,3}, *defaults, QueryLimits{32768,32}})
+    {
+        ReadQuery query;
+        query.setLimits(limits);
+        query.enableSave(true);
+        REQUIRE(query.open(fixture.path, ReadQuery::Access::Disposable) == SQLITE_OK);
+        auto execute = [&](std::string sql, int code, size_t budget = QueryLimits::candidateBytes) {
+            REQUIRE(query.execute(sql, budget, csv) == code);
+        };
+        std::string sql = "SELECT 1";
+        for (int i = 1; i < limits.columns-1; ++i)
+            sql += ",1";
+        execute(sql, SQLITE_OK);
+        execute(sql+",1", SQLITE_OK);
+        execute(sql+",1,1", SQLITE_TOOBIG);
+        CHECK(query.result()->columns == limits.columns);
+        std::string rows = "SELECT v FROM t ORDER BY id LIMIT ";
+        execute(rows+std::to_string(limits.rows-1), SQLITE_OK);
+        execute(rows+std::to_string(limits.rows), SQLITE_OK);
+        auto prior = query.result();
+        REQUIRE(prior->count == limits.rows);
+        REQUIRE(prior->sources.size() == 1);
+        CHECK(prior->sources.front().keys.back() == limits.rows);
+        CHECK(prior->used == limits.rows*(sizeof(long)+6));
+        REQUIRE(query.selectRow(limits.rows, csv) == SQLITE_OK);
+        execute(rows+std::to_string(limits.rows+1), SQLITE_TOOBIG);
+        execute(rows+std::to_string(limits.rows), SQLITE_TOOBIG, 4096);
+        if (limits.rows == QueryLimits::maxRows)
+        {
+            // The rows alone fit. Identity storage and its growth peak must fit as well.
+            execute(rows+"32768", SQLITE_TOOBIG, 600000);
+            execute("SELECT v FROM t WHERE id <= 16385", SQLITE_TOOBIG, 550000);
+        }
+        CHECK(query.result() == prior);
+        CHECK(query.position() == limits.rows);
+        CHECK(query.selectRow(limits.rows+1, csv) == SQLITE_RANGE);
+        CHECK((query.takeRow() == ByteBuffer{'x',155}));
+    }
+}
+
+TEST_CASE("Internal wide UPDATE keeps the guest parameter limit independent")
+{
+    Fixture fixture;
+    std::string schema = "CREATE TABLE t(id INTEGER PRIMARY KEY";
+    std::string sql = "SELECT ";
+    for (unsigned i = 0; i < 32; ++i)
+    {
+        schema += ",v"+std::to_string(i)+" TEXT DEFAULT 'a'";
+        sql += (i ? ",v" : "v")+std::to_string(i);
+    }
+    fixture.create((schema+");INSERT INTO t DEFAULT VALUES;").c_str());
+    ReadQuery query;
+    query.setLimits({32768,32});
+    query.enableBinding(true);
+    query.enableSave(true);
+    REQUIRE(query.open(fixture.path, ReadQuery::Access::Disposable) == SQLITE_OK);
+    auto csv = [](const auto &typed, auto &row) { return QueryText::render(typed, row, {}, false); };
+    REQUIRE(query.execute(sql+" FROM t", QueryLimits::candidateBytes, csv) == SQLITE_OK);
+    for (unsigned first : {0,16})
+    {
+        QueryEdits stage;
+        QueryProjection targets;
+        for (unsigned i = first; i < first+16; ++i)
+            targets.order.push_back(i);
+        stage.begin(1,targets);
+        for (unsigned i = 0; i < 16; ++i)
+            REQUIRE(stage.value(query,"b",csv) == (i == 15 ? QueryEdits::Result::Changed : QueryEdits::Result::Pending));
+    }
+    bool changed = false;
+    REQUIRE(query.save(1, QueryLimits::candidateBytes, csv, changed) == SQLITE_OK);
+    REQUIRE(query.execute("SELECT ?17", QueryLimits::candidateBytes, csv) != SQLITE_OK);
+    ReadQuery reader;
+    REQUIRE(reader.open(fixture.path) == SQLITE_OK);
+    REQUIRE(reader.execute("SELECT v0,v16,v31 FROM t", QueryLimits::candidateBytes, csv) == SQLITE_OK);
+    CHECK((reader.takeRow() == ByteBuffer{'b',',','b',',','b',155}));
+}

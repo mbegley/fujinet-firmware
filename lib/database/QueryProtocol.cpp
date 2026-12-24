@@ -57,8 +57,9 @@ std::string normalize(std::string_view value)
 
 }
 
-QueryProtocol::QueryProtocol(const char *path, const char *root, const char *archive, ReadQuery::Access access)
-    : _cleanMinutes(idleSetting("FUJINET_QUERY_IDLE_MINUTES", 60)),
+QueryProtocol::QueryProtocol(const char *path, const char *root, const char *archive, ReadQuery::Access access,
+                             QueryLimits limits)
+    : _limits(limits), _cleanMinutes(idleSetting("FUJINET_QUERY_IDLE_MINUTES", 60)),
       _uploadMinutes(std::min(_cleanMinutes, idleSetting("FUJINET_QUERY_UPLOAD_MINUTES", 5))),
       _catalog(root), _access(access), _path(path), _root(root ? root : ""), _archive(archive ? archive : ""),
       _challenge(freshToken())
@@ -443,10 +444,18 @@ QueryProtocol::Error QueryProtocol::perform(Channel &channel, size_t budget)
     case Operation::OpenSave:
     case Operation::OpenConfirmed:
     case Operation::Open:
+    {
         if ((op == Operation::OpenReload || op == Operation::OpenBind || op == Operation::OpenRaw ||
              op == Operation::OpenStream || op == Operation::OpenBinary) && budget < Channel::provenance)
             return Error::Limit;
         channel.binaryEnabled = op == Operation::OpenBinary;
+        auto limits = _limits;
+        if (!channel.binaryEnabled)
+        {
+            limits.rows = std::min(limits.rows, QueryLimits{}.rows);
+            limits.columns = std::min(limits.columns, QueryLimits{}.columns);
+        }
+        channel.query.setLimits(limits);
         channel.streamEnabled = channel.binaryEnabled || op == Operation::OpenStream;
         channel.rawEnabled = channel.streamEnabled || op == Operation::OpenRaw;
         channel.binding = channel.rawEnabled || op == Operation::OpenBind;
@@ -468,6 +477,7 @@ QueryProtocol::Error QueryProtocol::perform(Channel &channel, size_t budget)
         if ((channel.config & QueryText::binaryRows) && ((channel.config & 32) || body.substr(2).starts_with("@")))
             return Error::Unsupported;
         return open(channel, body.substr(channel.diagnostics ? 2 : 1));
+    }
     case Operation::Bind:
     case Operation::ClearBinds:
         return bindCommand(channel, body, budget);
@@ -672,12 +682,12 @@ void QueryProtocol::process(size_t legacyBytes)
     size_t used = 0;
     for (const auto &other : _channels)
         used += other.query.bytes()+other.extraCharge();
-    constexpr size_t pool = 2 * 1024 * 1024;
+    constexpr size_t pool = QueryLimits::poolBytes;
     constexpr size_t global = ResultSnapshot::quota + pool;
     channel.publish = {};
     channel.acceptedSave = false;
     auto previous = channel.query.execution();
-    auto error = perform(channel, std::min<size_t>({1024 * 1024, pool - std::min(pool, used),
+    auto error = perform(channel, std::min<size_t>({QueryLimits::candidateBytes, pool - std::min(pool, used),
                                                   global - std::min(global, used + legacyBytes)}));
     auto &header = completed.header;
     header.flags = error == Error::None ? 2 : 3;
@@ -1035,7 +1045,7 @@ QueryProtocol::Error QueryProtocol::inspect(Channel &channel, std::string_view b
         resultCode = QueryText::discover(category, property, suffix,
             {active, used, result ? result->used : 0, minutes*60000, channel.database == "@system", _handler,
              channel.editing, channel.saving, result ? result->editBytes : 0, channel.reload, channel.binding,
-             channel.rawEnabled, channel.streamEnabled, channel.binaryEnabled}, response);
+             channel.rawEnabled, channel.streamEnabled, channel.binaryEnabled, channel.query.limits()}, response);
     }
     else if (channel.reload && ((category == 1 && (property == 10 || property == 12)) ||
                                 (category == 4 && property == 10)))
@@ -1180,7 +1190,7 @@ QueryProtocol::Error QueryProtocol::bindCommand(Channel &channel, std::string_vi
         if (body.size() != 2 || static_cast<uint8_t>(body[1]) > 4)
             return Error::Request;
         uint8_t index = body[0];
-        if (!index || index > 16)
+        if (!index || index > QueryLimits::maxBindings)
             return Error::Position;
         size_t growth = index > channel.values.size() ? index-channel.values.size() : 0;
         if (growth*ResultSnapshot::bindCharge + Channel::staging > budget)
@@ -1201,7 +1211,7 @@ QueryProtocol::Error QueryProtocol::bindCommand(Channel &channel, std::string_vi
         channel.poisoned = true;
         auto &input = channel.prefix;
         bool blob = channel.bindType == 4;
-        if (channel.request.offset != input.size() || input.size()+body.size() > (blob ? 4100 : 16384))
+        if (channel.request.offset != input.size() || input.size()+body.size() > (blob ? 4+QueryLimits::fieldBytes : 16384))
             return Error::BindValue;
         if (!blob && std::ranges::any_of(body, [](unsigned char c) { return c < 32 || c > 126; }))
             return Error::BindValue;
@@ -1210,7 +1220,7 @@ QueryProtocol::Error QueryProtocol::bindCommand(Channel &channel, std::string_vi
         if (blob && input.size() >= 4)
         {
             std::memcpy(&length,input.data(),4);
-            if (length > 4096 || input.size() > 4U+length)
+            if (length > QueryLimits::fieldBytes || input.size() > 4U+length)
                 return Error::BindValue;
         }
         if (op == Operation::BindPart)
@@ -1366,6 +1376,9 @@ QueryProtocol::Error QueryProtocol::editCommand(Channel &channel, std::string_vi
                     return Error::Spool;
                 return state == State::Pending ? Error::None : Error::InvalidValue;
             }
+            // More targets would alias the resident BIND transfer state.
+            if (targets.order.size() > QueryLimits::maxEditTargets)
+                return Error::Limit;
             channel.edit.begin(position, std::move(targets));
             state = State::Pending;
         }

@@ -6,6 +6,20 @@
 #include <optional>
 #include <sqlite3.h>
 
+struct QueryLimits
+{
+    static constexpr unsigned maxRows = 32768;
+    static constexpr unsigned maxColumns = ResultSnapshot::maxQueryColumns;
+    static constexpr unsigned maxBindings = 16;
+    static constexpr size_t fieldBytes = 4096;
+    static constexpr unsigned maxEditTargets = 16;
+    static constexpr size_t candidateBytes = 1024 * 1024;
+    static constexpr size_t poolBytes = 2 * candidateBytes;
+    uint16_t rows = 4096, columns = 16;
+
+    static std::optional<QueryLimits> parse(const char *rows, const char *columns);
+};
+
 // Worker-owned. The adapter renders typed rows before publication.
 class ReadQuery
 {
@@ -41,6 +55,8 @@ public:
     void close();
     enum class Spelling { Compact, SourceMask, ParameterMask };
     static std::string normalizeSql(std::string_view input, Spelling spelling = Spelling::Compact);
+    void setLimits(QueryLimits limits) { _limits = limits; }
+    QueryLimits limits() const { return _limits; }
     void enableBinding(bool enabled) { _binding = enabled; }
     void enableReload(bool enabled) { _reload = enabled; }
     void enableSave(bool enabled) { _save = enabled; }
@@ -56,6 +72,7 @@ public:
     size_t bytes() const { return _result ? _result->used + _result->metadataBytes : 0; }
 
 private:
+    QueryLimits _limits;
     bool _binding = false, _reload = false, _save = false, _internal = false, _persisting = false;
     Execution _execution;
     Access _access = Access::ReadOnly;

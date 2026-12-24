@@ -69,7 +69,7 @@ sqlite3_stmt *QuerySave::captureKeys(sqlite3 *db, sqlite3_stmt *original, Result
         mask = ReadQuery::normalizeSql(sql, ReadQuery::Spelling::SourceMask);
     auto suffix = projection(normalized ? std::string_view(mask) : sql);
     int columns = sqlite3_column_count(original);
-    if (suffix.empty() || columns > 16)
+    if (suffix.empty() || columns > static_cast<int>(QueryLimits::maxColumns))
         return nullptr;
     auto rest = suffix;
     token(rest);
@@ -356,12 +356,12 @@ int ReadQuery::save(uint16_t position, size_t budget, const Renderer &render, bo
         rc = SQLITE_TOOBIG;
     if (rc == SQLITE_OK)
     {
-        budget = std::min(budget-QueryEdits::scratch, 1024*1024-result.metadataBytes);
+        budget = std::min(budget-QueryEdits::scratch, QueryLimits::candidateBytes-result.metadataBytes);
         _persisting = _internal = true;
         _ticks = 0;
         _deadline = start + std::chrono::seconds(2);
         sqlite3_progress_handler(_connection, 100, progress, this);
-        int variables = sqlite3_limit(_connection, SQLITE_LIMIT_VARIABLE_NUMBER, 17);
+        int variables = sqlite3_limit(_connection, SQLITE_LIMIT_VARIABLE_NUMBER, result.columns+1);
         auto execute = [&](const char *sql) {
             return sqlite3_exec(_connection, sql, nullptr, nullptr, nullptr);
         };

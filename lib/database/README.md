@@ -46,6 +46,17 @@ before saving and repeat the query after changing the schema.
 
 ## Query service
 
+The PC operator can set these optional decimal limits before startup.
+
+|Variable|Default|Range|
+|---|---:|---:|
+|FUJINET_QUERY_MAX_ROWS|4096|1–32768|
+|FUJINET_QUERY_MAX_COLUMNS|16|1–32|
+
+Unset means default. Empty, signed, padded with whitespace, malformed or out-of-range input disables the query service and logs a diagnostic. Restart to change either setting. Neither grants access. T22 clients discover the effective limits through META 7,1 and 7,2. Older profiles also observe lower limits but cannot exceed the defaults. SQL Manager has independent limits.
+
+A result must still fit the existing byte and time budgets. A candidate gets at most 1 MiB including its spool index, metadata and retained source identity. The old snapshot remains charged during replacement. The shared Q limit is 2 MiB. These charges do not measure available memory or disk space. Each value remains limited to 4096 bytes and each encoded row to 8192 bytes. Use at most 16 targets per EDITFIELDS and 16 SQL parameter slots regardless of width.
+
 The same PC configuration that enables the console exposes the configured file as
 `books` to one v2 host with eight independent slots. Optionally set
 `FUJINET_QUERY_ARCHIVE_DB` to an absolute path for a second alias, `archive`.

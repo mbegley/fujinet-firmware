@@ -9,7 +9,7 @@ struct Field
     uint8_t tag;
     size_t raw, start, end;
 };
-using Geometry = std::array<Field, 16>;
+using Geometry = std::array<Field, QueryLimits::maxColumns>;
 constexpr uint8_t binaryRows = 8;
 int renderRow(const ByteBuffer &typed, ByteBuffer &row, const QueryProjection &projection, uint8_t config,
               Geometry *geometry = nullptr);
@@ -49,6 +49,7 @@ struct Resources
     bool editing = false, saving = false;
     size_t editBytes = 0;
     bool reload = false, binding = false, raw = false, stream = false, binary = false;
+    QueryLimits limits{};
 };
 Error discover(uint8_t category, uint8_t property, std::string_view suffix, Resources resources, ByteBuffer &out);
 Diagnostic local(uint8_t native);

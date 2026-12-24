@@ -56,7 +56,7 @@ int escape(ByteBuffer &row, const uint8_t *data, size_t length, bool fields, boo
 }
 
 struct Cell { uint8_t type; std::span<const uint8_t> bytes; };
-using Cells = std::array<Cell, 16>;
+using Cells = std::array<Cell, QueryLimits::maxColumns>;
 
 static int decode(const ByteBuffer &typed, Cells &cells, size_t &count)
 {
@@ -86,7 +86,7 @@ Error pin(const ByteBuffer &typed, size_t index, ByteBuffer &bytes)
     auto [type, value] = cells[index];
     if (type != 'T' && type != 'B' && type != 'N')
         return Error::Unsupported;
-    if (value.size() > 4096)
+    if (value.size() > QueryLimits::fieldBytes)
         return Error::Limit;
     bytes.assign(value.begin(), value.end());
     return Error::None;
@@ -137,7 +137,7 @@ int renderRow(const ByteBuffer &typed, ByteBuffer &row, const QueryProjection &p
             return SQLITE_CORRUPT;
         auto [tag, bytes] = cells[index];
         size_t length = tag == 'I' || tag == 'F' ? sizeof(Payload) : bytes.size();
-        if (bytes.size() > 4096 || 5+length > ResultSnapshot::maxRow-total)
+        if (bytes.size() > QueryLimits::fieldBytes || 5+length > ResultSnapshot::maxRow-total)
             return SQLITE_TOOBIG;
         total += 5+length;
     }
@@ -452,7 +452,6 @@ Error inspect(const ResultSnapshot *result, const QueryProjection &projection, C
         return number(visible);
     if (category == 3 && property == 2)
     {
-        // At most 16 columns, so both decimal header records fit in six bytes.
         response.clear();
         unsigned next = args.start;
         while (next <= visible && next-args.start < args.count)
@@ -574,9 +573,9 @@ Error discover(uint8_t category, uint8_t property, std::string_view suffix, Reso
             return Error::Request;
         switch (property)
         {
-        case 1: return number(4096);
-        case 2: return number(16);
-        case 3: return number(4096);
+        case 1: return number(r.limits.rows);
+        case 2: return number(r.limits.columns);
+        case 3: return number(QueryLimits::fieldBytes);
         case 4: return number(ResultSnapshot::maxRow);
         case 5: case 20: return number(8);
         case 6: return number(r.active);
@@ -585,8 +584,8 @@ Error discover(uint8_t category, uint8_t property, std::string_view suffix, Reso
         case 13: return !r.editing ? Error::Unsupported : r.system ? unknown() : number(r.editBytes);
         case 14: return r.system ? unknown() : scalar(out, "FILE");
         case 15: case 16: return number(4096);
-        case 17: return r.binding ? number(16) : Error::Unsupported;
-        case 18: return number(2 * 1024 * 1024);
+        case 17: return r.binding ? number(QueryLimits::maxBindings) : Error::Unsupported;
+        case 18: return number(QueryLimits::poolBytes);
         case 19: return number(r.used);
         case 21: return number(r.saving ? 32 : 1);
         case 22: return number(r.saving ? 8192 : ReadQuery::Execution{}.message.size());
