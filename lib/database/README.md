@@ -53,12 +53,12 @@ The PC operator can set these optional decimal limits before startup.
 |FUJINET_QUERY_MAX_ROWS|4096|1–32768|
 |FUJINET_QUERY_MAX_COLUMNS|16|1–32|
 
-Unset means default. Empty, signed, padded with whitespace, malformed or out-of-range input disables the query service and logs a diagnostic. Restart to change either setting. Neither grants access. T22 clients discover the effective limits through META 7,1 and 7,2. Older profiles also observe lower limits but cannot exceed the defaults. SQL Manager has independent limits.
+Unset means default. Empty, signed, padded with whitespace, malformed or out-of-range input disables the query service and logs a diagnostic. Restart to change either setting. Neither grants access. Profile 1 clients discover the effective limits through META 7,1 and 7,2. SQL Manager has independent limits.
 
 A result must still fit the existing byte and time budgets. A candidate gets at most 1 MiB including its spool index, metadata and retained source identity. The old snapshot remains charged during replacement. The shared Q limit is 2 MiB. These charges do not measure available memory or disk space. Each value remains limited to 4096 bytes and each encoded row to 8192 bytes. Use at most 16 targets per EDITFIELDS and 16 SQL parameter slots regardless of width.
 
 The same PC configuration that enables the console exposes the configured file as
-`books` to one v2 host with eight independent slots. Optionally set
+`books` to one wire 3.0 host with eight independent slots. Optionally set
 `FUJINET_QUERY_ARCHIVE_DB` to an absolute path for a second alias, `archive`.
 Logical names ignore ASCII case. File paths keep their original spelling.
 A managed name collision blocks that alias at OPEN. Connections default to read-only,
@@ -106,6 +106,21 @@ identity. Unrecoverable confirmation loss requires independent reconciliation.
 The replay cache is volatile. Reset can race a commit. CLOSE and expiry release
 uncommitted transactions without committing them. Only row results replace a
 snapshot. Use a fresh SELECT to see changes. No RETURNING or batches.
+
+Wire 3.0 requires profile 1 (feature bits 0–37, eight slots, 256-byte
+frames with 224 payload bytes). H with AUX 1 reads 32 bytes under the
+service lock, even during worker activity. It observes the challenge without
+reserving a lane, changing session state or extending any deadline.
+The reply starts with QD, 3, 0, eight challenge bytes and 1, 32, 1, 0,
+followed by 16 zeros. On refusal (including old AUX 0), the challenge is
+zero, the last two header bytes are 0, 1 and the tail is padded ASCII.
+
+Probe again before first use. A fresh T START requires the current challenge,
+control slot 8, generation and offset zero, sequence 1, both fragment flags
+and exactly four little-endian 16-bit values (1, 1, 18, 0). The worker
+replaces the prior session and rolls back open transactions even if the
+client misses the U reply or the following OPEN fails. Check the challenge
+echo and new session in U. Upgrade both peers together.
 
 Discovery and request exchange use H/T/U/Y/K. The service worker owns the query
 connections and typed snapshots. Each slot publishes one row at a time,

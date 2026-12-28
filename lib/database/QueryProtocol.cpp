@@ -8,6 +8,8 @@
 namespace
 {
 using Op = QueryProtocol::Operation;
+// This build implements all 38 query features. Grants are checked separately.
+constexpr uint64_t features = 0x3fffffffffULL;
 
 bool opening(Op op)
 {
@@ -150,7 +152,7 @@ success_is_true QueryProtocol::receive(Bytes data)
         RETURN_ERROR_AS_FALSE();
     Header header;
     std::memcpy(&header, data.data(), sizeof(header));
-    if (header.major != 2 || header.minor || header.error || header.flags != 3 ||
+    if (header.major != 3 || header.minor || header.error || header.flags != 3 ||
         header.size != data.size()-sizeof(header) || header.total != header.size)
         RETURN_ERROR_AS_FALSE();
     bool start = header.operation == Operation::Start;
@@ -169,7 +171,8 @@ success_is_true QueryProtocol::receive(Bytes data)
     if (start)
     {
         if (header.session != _challenge || header.generation || header.sequence != 1 ||
-            header.offset || header.size != 8 || data[32] || data[33])
+            header.offset || !profileError(1, features).empty() ||
+            !std::ranges::equal(data.subspan(sizeof(Header)), startBody))
             RETURN_ERROR_AS_FALSE();
     }
     else
@@ -220,25 +223,38 @@ success_is_true QueryProtocol::acknowledge(Bytes data)
     RETURN_SUCCESS_AS_TRUE();
 }
 
+std::string_view QueryProtocol::profileError(uint16_t profile, uint64_t available)
+{
+    if (profile != 1)
+        return "NEED Q PROFILE 1";
+    if ((available & requiredFeatures) != requiredFeatures)
+        return "MISSING FEATURES";
+    return {};
+}
+
 success_is_true QueryProtocol::read(char command, uint16_t aux, Frame &frame, size_t &size)
 {
     frame.fill(0);
-    if (command == 'H' && !aux)
+    if (command == 'H')
     {
+        static_assert(control == 8 && Frame{}.size() == 256);
+        auto error = profileError(aux, features);
         frame[0] = 'Q';
         frame[1] = 'D';
-        frame[2] = 2;
-        std::copy(_challenge.begin(), _challenge.end(), frame.begin()+4);
-        frame[12] = 255;
-        frame[13] = 255;
-        frame[14] = 255;
-        frame[15] = 255;
-        frame[16] = 63;
-        frame[20] = control;
-        u16le_t maximum{};
-        maximum = frame.size();
-        std::memcpy(frame.data()+22, &maximum, sizeof(maximum));
-        frame[24] = 1;
+        frame[2] = 3;
+        frame[12] = 1;
+        frame[13] = 32;
+        if (error.empty())
+        {
+            frame[14] = 1;
+            std::copy(_challenge.begin(), _challenge.end(), frame.begin()+4);
+        }
+        else
+        {
+            frame[15] = 1;
+            std::fill_n(frame.begin()+16, 16, ' ');
+            std::copy_n(error.begin(), std::min<size_t>(16, error.size()), frame.begin()+16);
+        }
         size = 32;
         RETURN_SUCCESS_AS_TRUE();
     }
@@ -448,7 +464,9 @@ QueryProtocol::Error QueryProtocol::perform(Channel &channel, size_t budget)
         }
         _next = freshToken();
         channel.completed.echo = channel.request.session;
-        channel.completed.header.session = freshToken();
+        do
+            channel.completed.header.session = freshToken();
+        while (channel.completed.header.session == channel.request.session);
         return Error::None;
     case Operation::OpenBinary:
     case Operation::OpenCancel:

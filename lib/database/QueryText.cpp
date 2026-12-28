@@ -630,7 +630,7 @@ Error discover(uint8_t category, uint8_t property, std::string_view suffix, Reso
         if (suffix.empty())
             return Error::Request;
         return number(std::ranges::find(supported, args.feature) != supported.end());
-    case 2: return number(2);
+    case 2: return number(3);
     case 3: return number(0);
     case 4: return scalar(out, "1.0.0");
     case 5: return r.handler.empty() ? unknown() : scalar(out, r.handler);

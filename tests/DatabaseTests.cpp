@@ -10,6 +10,8 @@
 
 namespace
 {
+constexpr std::string_view startBody{"\x01\x00\x01\x00\x12\x00\x00\x00", 8};
+
 struct Fixture
 {
     std::string path = "database-" + std::to_string(std::random_device{}()) + ".db";
@@ -211,7 +213,7 @@ TEST_CASE("Stream budget includes prefixes and a full queue is cancellable")
         service.configureQuery(fixture.path.c_str(), nullptr);
         QueryProtocol::Frame reply;
         size_t size{};
-        REQUIRE(service.queryRead('H', 0, reply, size).is_success());
+        REQUIRE(service.queryRead('H', 1, reply, size).is_success());
         QueryProtocol::Header header;
         header.operation = QueryProtocol::Operation::Start;
         header.slot = 8;
@@ -221,6 +223,7 @@ TEST_CASE("Stream budget includes prefixes and a full queue is cancellable")
         header.total = 8;
         std::copy_n(reply.begin()+4, 8, header.session.begin());
         ByteBuffer start(sizeof(header)+8);
+        std::copy(startBody.begin(), startBody.end(), start.begin()+sizeof(header));
         std::memcpy(start.data(), &header, sizeof(header));
         REQUIRE(service.queryWrite('T', start).is_success());
         auto deadline = std::chrono::steady_clock::now() + 1s;
@@ -398,11 +401,11 @@ TEST_CASE("Query protocol fences generations and preserves the last published ro
     using Frame = QueryProtocol::Frame;
     Frame response{};
     size_t length = 0;
-    REQUIRE(protocol.read('H', 0, response, length).is_success());
+    REQUIRE(protocol.read('H', 1, response, length).is_success());
     CHECK(length == 32);
-    CHECK(response[12] == 255);
-    CHECK(response[13] == 255);
-    CHECK(response[20] == 8);
+    CHECK(response[12] == 1);
+    CHECK(response[13] == 32);
+    CHECK(response[14] == 1);
     QueryProtocol::Header header;
     header.operation = Operation::Start;
     header.slot = 8;
@@ -427,7 +430,7 @@ TEST_CASE("Query protocol fences generations and preserves the last published ro
         CHECK(length == 64);
         return frame;
     };
-    auto start = send(std::string(8, 0));
+    auto start = send(startBody);
     CHECK(std::equal(header.session.begin(), header.session.end(), response.begin()+48));
     std::copy_n(response.begin()+4, 8, header.session.begin());
     header.slot = 0;
@@ -485,14 +488,14 @@ TEST_CASE("Query protocol fences generations and preserves the last published ro
     CHECK(protocol.read('Y', 0, response, length).is_error());
     REQUIRE(protocol.read('U', 0, response, length).is_success());
     CHECK(response[31] == 13);
-    REQUIRE(protocol.read('H', 0, response, length).is_success());
+    REQUIRE(protocol.read('H', 1, response, length).is_success());
     header = {};
     header.operation = Operation::Start;
     header.slot = 8;
     header.sequence = 1;
     header.flags = 3;
     std::copy_n(response.begin()+4, 8, header.session.begin());
-    send(std::string(8, 0));
+    send(startBody);
     CHECK(protocol.receive(start).is_error());
     CHECK(protocol.receive(opened).is_error());
 }
@@ -586,9 +589,9 @@ TEST_CASE("Eight independent Q slots share admission, expiry and a reset fence")
         return frame;
     };
     auto start = [&] {
-        REQUIRE(protocol.read('H', 0, reply, size).is_success());
+        REQUIRE(protocol.read('H', 1, reply, size).is_success());
         std::copy_n(reply.begin()+4, 8, header.session.begin());
-        queue(8, Op::Start, 1, std::string(8, 0));
+        queue(8, Op::Start, 1, startBody);
     };
     auto complete = [&](uint8_t slot, unsigned error = 0) {
         REQUIRE(protocol.pending());
@@ -1457,9 +1460,9 @@ TEST_CASE("Confirmed SQL survives lost responses without re-executing mutations"
         return bytes;
     };
     auto start = [&] {
-        REQUIRE(protocol.read('H', 0, reply, length).is_success());
+        REQUIRE(protocol.read('H', 1, reply, length).is_success());
         std::copy_n(reply.begin()+4, 8, token.begin());
-        auto bytes = packet(8, Op::Start, std::string(8, 0));
+        auto bytes = packet(8, Op::Start, startBody);
         REQUIRE(protocol.receive(bytes).is_success());
         protocol.process(0);
         protocol.deliver();
@@ -1518,9 +1521,9 @@ TEST_CASE("Confirmed SQL survives lost responses without re-executing mutations"
         REQUIRE(protocol.receive(second).is_success());
         if (dispatched)
             protocol.process(0);
-        REQUIRE(protocol.read('H', 0, reply, length).is_success());
+        REQUIRE(protocol.read('H', 1, reply, length).is_success());
         std::copy_n(reply.begin()+4, 8, token.begin());
-        auto reset = packet(8, Op::Start, std::string(8, 0));
+        auto reset = packet(8, Op::Start, startBody);
         REQUIRE(protocol.receive(reset).is_success());
         REQUIRE(protocol.receive(reset).is_success());
         CHECK(protocol.read('U', 0, reply, length).is_error());
@@ -1602,8 +1605,8 @@ TEST_CASE("Confirmed SQL survives lost responses without re-executing mutations"
     }
     {
         start();
-        REQUIRE(protocol.read('H', 0, reply, length).is_success());
-        CHECK((reply[16] & 32) == 32);
+        REQUIRE(protocol.read('H', 1, reply, length).is_success());
+        CHECK(reply[14] == 1);
         open(0, Op::OpenCancel, std::string_view("\xc4\0books",7));
         open(1, Op::OpenAsync, std::string_view("\xc6\0books",7));
         auto cancel = [](ByteBuffer bytes) {
@@ -1688,9 +1691,9 @@ TEST_CASE("Confirmed SQL survives lost responses without re-executing mutations"
         auto pending = packet(0, Op::Execute, "SELECT 1");
         REQUIRE(protocol.receive(pending).is_success());
         REQUIRE(protocol.acknowledge(cancel(pending)).is_success());
-        REQUIRE(protocol.read('H', 0, reply, length).is_success());
+        REQUIRE(protocol.read('H', 1, reply, length).is_success());
         std::copy_n(reply.begin()+4, 8, token.begin());
-        REQUIRE(protocol.receive(packet(8, Op::Start, std::string(8, 0))).is_success());
+        REQUIRE(protocol.receive(packet(8, Op::Start, startBody)).is_success());
         CHECK(protocol.acknowledge(cancel(pending)).is_error());
         protocol.process(0);
         protocol.deliver();
@@ -1700,8 +1703,8 @@ TEST_CASE("Confirmed SQL survives lost responses without re-executing mutations"
     }
     {
         start();
-        REQUIRE(protocol.read('H', 0, reply, length).is_success());
-        CHECK((reply[16] & 24) == 24);
+        REQUIRE(protocol.read('H', 1, reply, length).is_success());
+        CHECK(reply[14] == 1);
         open(0, Op::OpenAsync, std::string_view("\xc6\0books",7));
         open(1, Op::OpenAsync, std::string_view("\xc4\0books",7));
         auto first = packet(0, Op::Execute, "SELECT 1");
@@ -1713,8 +1716,18 @@ TEST_CASE("Confirmed SQL survives lost responses without re-executing mutations"
         ack.resize(32);
         std::fill(ack.begin()+20, ack.end(), 0);
         ack[30] = 1;
+        auto observeProfile = [&] {
+            auto deadline = protocol.expiry();
+            QueryProtocol::Frame observed{};
+            REQUIRE(protocol.read('H', 1, observed, length).is_success());
+            CHECK(observed[14] == 1);
+            REQUIRE(protocol.read('H', 0, observed, length).is_success());
+            CHECK(observed[14] == 0);
+            CHECK(protocol.expiry() == deadline);
+        };
         for (int phase = 0; phase < 2; ++phase)
         {
+            observeProfile();
             REQUIRE(protocol.read('U', 0, reply, length).is_success());
             CHECK(reply[30] == 1);
             CHECK(std::equal(first.begin(), first.begin()+20, reply.begin()));
@@ -1726,6 +1739,7 @@ TEST_CASE("Confirmed SQL survives lost responses without re-executing mutations"
                 protocol.process(0);
         }
         protocol.deliver();
+        observeProfile();
         REQUIRE(protocol.read('U', 0, reply, length).is_success());
         CHECK(reply[30] == 2);
         CHECK(protocol.read('Y', 0, reply, length).is_error());
@@ -2373,9 +2387,9 @@ TEST_CASE("Confirmed SQL survives lost responses without re-executing mutations"
     REQUIRE(protocol.receive(commit).is_success());
     protocol.process(0);
     CHECK(value() == 16);
-    REQUIRE(protocol.read('H', 0, reply, length).is_success());
+    REQUIRE(protocol.read('H', 1, reply, length).is_success());
     std::copy_n(reply.begin()+4, 8, token.begin());
-    REQUIRE(protocol.receive(packet(8, Op::Start, std::string(8, 0))).is_success());
+    REQUIRE(protocol.receive(packet(8, Op::Start, startBody)).is_success());
     protocol.deliver();
     protocol.process(0);
     protocol.deliver();
@@ -2461,7 +2475,7 @@ TEST_CASE("Confirmed OPEN checks the disposable path independently of caller fla
         h.flags = 3;
         h.sequence = 1;
         h.operation = QueryProtocol::Operation::Start;
-        REQUIRE(protocol.read('H', 0, reply, size).is_success());
+        REQUIRE(protocol.read('H', 1, reply, size).is_success());
         auto run = [&](std::string_view body) {
             std::copy_n(reply.begin()+4, 8, h.session.begin());
             h.total = body.size();
@@ -2474,7 +2488,7 @@ TEST_CASE("Confirmed OPEN checks the disposable path independently of caller fla
             protocol.deliver();
             REQUIRE(protocol.read('U', h.slot, reply, size).is_success());
         };
-        run(std::string(8, 0));
+        run(startBody);
         h.operation = QueryProtocol::Operation::OpenConfirmed;
         h.slot = 0;
         h.generation = 1;
@@ -2710,4 +2724,56 @@ TEST_CASE("Internal wide UPDATE keeps the guest parameter limit independent")
     REQUIRE(reader.open(fixture.path) == SQLITE_OK);
     REQUIRE(reader.execute("SELECT v0,v16,v31 FROM t", QueryLimits::candidateBytes, csv) == SQLITE_OK);
     CHECK((reader.takeRow() == ByteBuffer{'b',',','b',',','b',155}));
+}
+
+TEST_CASE("Q profile discovery and invalid START leave the control lane alone")
+{
+    Fixture fixture;
+    QueryProtocol protocol(fixture.path.c_str(), nullptr);
+    QueryProtocol::Frame hello{}, reply{};
+    size_t size{};
+    for (unsigned i = 0; i < 38; ++i)
+        CHECK_FALSE(QueryProtocol::profileError(1, QueryProtocol::requiredFeatures ^ (1ULL << i)).empty());
+    REQUIRE(protocol.read('H', 1, hello, size).is_success());
+    REQUIRE(size == 32);
+    CHECK(hello[2] == 3);
+    CHECK(hello[14] == 1);
+    CHECK(hello[15] == 0);
+    for (auto profile : {0, 2, 257})
+    {
+        REQUIRE(protocol.read('H', profile, reply, size).is_success());
+        CHECK(reply[14] == 0);
+        CHECK(reply[15] == 1);
+        CHECK(std::string(reply.begin()+16, reply.begin()+32) == "NEED Q PROFILE 1");
+    }
+    QueryProtocol::Header header;
+    header.operation = QueryProtocol::Operation::Start;
+    header.slot = 8;
+    header.sequence = 1;
+    header.flags = 3;
+    header.size = 8;
+    header.total = 8;
+    std::copy_n(hello.begin()+4, 8, header.session.begin());
+    ByteBuffer request(sizeof(header)+8);
+    std::memcpy(request.data(), &header, sizeof(header));
+    std::copy(startBody.begin(), startBody.end(), request.begin()+sizeof(header));
+    for (auto &byte : request)
+    {
+        byte ^= 1;
+        CHECK(protocol.receive(request).is_error());
+        byte ^= 1;
+        CHECK_FALSE(protocol.pending());
+    }
+    REQUIRE(protocol.receive(request).is_success());
+    REQUIRE(protocol.read('H', 1, reply, size).is_success());
+    CHECK(reply == hello);
+    CHECK(protocol.pending());
+    protocol.process(0);
+    REQUIRE(protocol.read('H', 1, reply, size).is_success());
+    CHECK(reply == hello);
+    protocol.deliver();
+    REQUIRE(protocol.read('H', 1, reply, size).is_success());
+    CHECK(reply != hello);
+    REQUIRE(protocol.receive(request).is_success());
+    CHECK_FALSE(protocol.pending());
 }
