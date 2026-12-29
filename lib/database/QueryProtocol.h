@@ -18,7 +18,6 @@ public:
                                      OpenBind, BindPart, BindFinal, ClearBinds, OpenRaw, OpenStream, StreamPart, OpenBinary, OpenAsync, OpenCancel,
                                      Field = 65, Name, Fields, List, Meta, Config, Guard, Bind = 74, Edit, EditFields, Revert, Save, SaveAll, Reload, Raw, Seek = 83, StreamWrite = 85, WriteChunk, Finish = 87 };
     static constexpr uint64_t requiredFeatures = 0x3fffffffffULL;
-    static constexpr std::array<uint8_t, 8> startBody{1, 0, 1, 0, 18, 0, 0, 0};
     static std::string_view profileError(uint16_t profile, uint64_t features);
     struct Header
     {

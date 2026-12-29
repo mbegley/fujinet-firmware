@@ -2757,23 +2757,69 @@ TEST_CASE("Q profile discovery and invalid START leave the control lane alone")
     ByteBuffer request(sizeof(header)+8);
     std::memcpy(request.data(), &header, sizeof(header));
     std::copy(startBody.begin(), startBody.end(), request.begin()+sizeof(header));
-    for (auto &byte : request)
+    for (auto &byte : std::span(request).first(sizeof(header)+2))
     {
         byte ^= 1;
         CHECK(protocol.receive(request).is_error());
         byte ^= 1;
         CHECK_FALSE(protocol.pending());
     }
+    for (unsigned length : {7, 9})
+    {
+        auto malformed = request;
+        auto changed = header;
+        changed.total = length;
+        changed.size = length;
+        malformed.resize(sizeof(header)+length);
+        std::memcpy(malformed.data(), &changed, sizeof(changed));
+        CHECK(protocol.receive(malformed).is_error());
+        CHECK_FALSE(protocol.pending());
+    }
+    auto replay = [&] {
+        REQUIRE(protocol.receive(request).is_success());
+        auto altered = request;
+        for (auto &byte : std::span(altered).last(6))
+        {
+            byte ^= 1;
+            CHECK(protocol.receive(altered).is_error());
+            byte ^= 1;
+        }
+    };
     REQUIRE(protocol.receive(request).is_success());
+    replay();
     REQUIRE(protocol.read('H', 1, reply, size).is_success());
     CHECK(reply == hello);
     CHECK(protocol.pending());
     protocol.process(0);
+    replay();
     REQUIRE(protocol.read('H', 1, reply, size).is_success());
     CHECK(reply == hello);
     protocol.deliver();
     REQUIRE(protocol.read('H', 1, reply, size).is_success());
     CHECK(reply != hello);
-    REQUIRE(protocol.receive(request).is_success());
+    QueryProtocol::Frame terminal{};
+    REQUIRE(protocol.read('U', 8, terminal, size).is_success());
+    replay();
     CHECK_FALSE(protocol.pending());
+    REQUIRE(protocol.read('U', 8, reply, size).is_success());
+    CHECK(reply == terminal);
+
+    for (size_t i = sizeof(header)+2; i < request.size(); ++i)
+    {
+        auto previous = request;
+        REQUIRE(protocol.read('H', 1, reply, size).is_success());
+        std::copy_n(reply.begin()+4, 8, request.begin()+4);
+        std::copy(startBody.begin(), startBody.end(), request.begin()+sizeof(header));
+        request[i] ^= 1;
+        REQUIRE(protocol.receive(request).is_success());
+        replay();
+        protocol.process(0);
+        replay();
+        protocol.deliver();
+        replay();
+        REQUIRE(protocol.read('U', 8, reply, size).is_success());
+        CHECK(reply[30] == 2);
+        CHECK(protocol.receive(previous).is_error());
+        CHECK_FALSE(protocol.pending());
+    }
 }

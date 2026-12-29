@@ -117,10 +117,12 @@ zero, the last two header bytes are 0, 1 and the tail is padded ASCII.
 
 Probe again before first use. A fresh T START requires the current challenge,
 control slot 8, generation and offset zero, sequence 1, both fragment flags
-and exactly four little-endian 16-bit values (1, 1, 18, 0). The worker
-replaces the prior session and rolls back open transactions even if the
-client misses the U reply or the following OPEN fails. Check the challenge
-echo and new session in U. Upgrade both peers together.
+and exactly four little-endian 16-bit values. The first selects profile 1.
+The other three report client major, minor and patch through META 8,5.
+All eight bytes must match on replay. The worker replaces the prior session
+and rolls back open transactions even if the client misses the U reply or
+the following OPEN fails. Check the challenge echo and new session in U.
+Upgrade the service before using a new client version.
 
 Discovery and request exchange use H/T/U/Y/K. The service worker owns the query
 connections and typed snapshots. Each slot publishes one row at a time,

@@ -171,8 +171,11 @@ success_is_true QueryProtocol::receive(Bytes data)
     if (start)
     {
         if (header.session != _challenge || header.generation || header.sequence != 1 ||
-            header.offset || !profileError(1, features).empty() ||
-            !std::ranges::equal(data.subspan(sizeof(Header)), startBody))
+            header.offset || header.size != 8)
+            RETURN_ERROR_AS_FALSE();
+        u16le_t profile{};
+        std::memcpy(&profile, data.data()+sizeof(Header), sizeof(profile));
+        if (!profileError(profile, features).empty())
             RETURN_ERROR_AS_FALSE();
     }
     else
