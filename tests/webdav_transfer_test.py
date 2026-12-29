@@ -64,7 +64,7 @@ def mirror(repo, work):
     shutil.rmtree(tree, ignore_errors=True)
 
     (tree / 'include').mkdir(parents=True)
-    for name in ('debug.h', 'ansi_codes.h'):
+    for name in ('debug.h', 'ansi_codes.h', 'global_types.h', 'fuji_endian.h'):
         shutil.copy(repo / 'include' / name, tree / 'include' / name)
     shutil.copytree(repo / 'lib/http/webdav', tree / 'lib/http/webdav')
     shutil.copy(stubs / 'httpService.h', tree / 'lib/http/httpService.h')
@@ -72,7 +72,8 @@ def mirror(repo, work):
     (tree / 'lib/config').mkdir()
     shutil.copy(stubs / 'fnPassword.h', tree / 'lib/config/fnPassword.h')
     sources = [tree / 'lib/http/webdav' / f
-               for f in ('handler.cpp', 'request.cpp', 'response.cpp', 'webdav_server.cpp')]
+               for f in ('handler.cpp', 'request.cpp', 'response.cpp', 'webdav_server.cpp',
+                         'body_capture.cpp', 'dav_util.cpp')]
 
     shutil.copytree(repo / 'lib/meatloaf', tree / 'lib/meatloaf')
     ml = tree / 'lib/meatloaf/meatloaf.cpp'

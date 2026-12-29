@@ -117,7 +117,6 @@ void sioDisk::sio_status(const FujiSIOPacket &packet)
         #3 - Unused ($00)
     */
     // TODO: Why $DF for second byte?
-    // TODO: Set bit 4 of drive status and bit 6 of FDC status on read-only disk
 #define DRIVE_DEFAULT_TIMEOUT_810 0xE0
 #define DRIVE_DEFAULT_TIMEOUT_XF551 0xFE
 
@@ -148,6 +147,12 @@ void sioDisk::sio_status(const FujiSIOPacket &packet)
 
     if (_media != nullptr)
         _media->status(_status);
+
+    if (_media != nullptr && _media->isReadOnly())
+    {
+        _status[0] |= DISK_DRIVE_STATUS_WRITE_PROTECT_ERROR;
+        _status[1] &= ~DISK_CTRL_STATUS_WRITE_PROTECT_ERROR;
+    }
 
     Debug_printf("response: 0x%02x, 0x%02x, 0x%02x\n", _status[0], _status[1], _status[2]);
 
@@ -214,10 +219,7 @@ void sioDisk::sio_write_percom_block()
     SYSTEM_BUS.transaction_success();
 }
 
-/* Mount Disk
-   We determine the type of image based on the filename extension.
-   If filename has no extension or is NULL, then we assume it's MEDIATYPE_ATR.
-*/
+// The extension picks out tapes and programs; a disk image's header says what it is.
 error_is_true sioDisk::mount(fnFile *fileh, const char *filename, uint32_t disksize,
                              disk_access_flags_t access_mode, fujiHost *host)
 {
@@ -264,18 +266,12 @@ mediatype_t sioDisk::mount_disk_media(fnFile *f, const char *filename, uint32_t 
     // Destroy any existing MediaType
     _media.reset();
 
-    switch (disk_type)
-    {
-    case MEDIATYPE_XEX:
-        _media = std::make_unique<MediaTypeXEX>();
-        break;
-    case MEDIATYPE_ATX:
+    if (MediaTypeATX::hasHeader(f))
         _media = std::make_unique<MediaTypeATX>();
-        break;
-    default:
+    else if (disk_type == MEDIATYPE_XEX)
+        _media = std::make_unique<MediaTypeXEX>();
+    else
         _media = std::make_unique<MediaTypeATR>();
-        break;
-    }
     device_active = true;
     mediatype_t mounted = _media->mount(f, filename, disksize, access_mode, host);
     if (mounted == MEDIATYPE_UNKNOWN)
@@ -309,9 +305,7 @@ void sioDisk::unmount()
     {
         _media->unmount();
         device_active = false;
-#ifndef ESP_PLATFORM // apc: good for ESP too?
         _media.reset();
-#endif
     }
 }
 

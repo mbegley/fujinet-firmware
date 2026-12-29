@@ -1,3 +1,20 @@
+// Meatloaf - A Commodore 64/128 multi-device emulator
+// https://github.com/idolpx/meatloaf
+// Copyright(C) 2020 James Johnston
+//
+// Meatloaf is free software : you can redistribute it and/or modify
+// it under the terms of the GNU General Public License as published by
+// the Free Software Foundation, either version 3 of the License, or
+// (at your option) any later version.
+//
+// Meatloaf is distributed in the hope that it will be useful,
+// but WITHOUT ANY WARRANTY; without even the implied warranty of
+// MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
+// GNU General Public License for more details.
+//
+// You should have received a copy of the GNU General Public License
+// along with Meatloaf. If not, see <http://www.gnu.org/licenses/>.
+
 #ifndef DRIVE_H
 #define DRIVE_H
 
@@ -42,6 +59,9 @@ class iecChannelHandler
   virtual uint8_t writeBufferData() = 0;
   virtual uint8_t readBufferData()  = 0;
   virtual MStream *getStream() { return nullptr; };
+
+  // forget data read ahead, after the stream has moved
+  void clearBuffer() { m_len = 0; m_ptr = 0; }
 
  protected:
   iecDrive *m_drive;
@@ -284,6 +304,7 @@ class iecDrive : public FujiDiskDrive
 
  private:
   void set_cwd(std::string path);
+  MStream *getChannelStream(uint8_t channel);
 
   // name a mounted image's handle has in Meatloaf's fnfile:// file system
   std::string mountName() const { return "drive" + std::to_string(m_devnr); }

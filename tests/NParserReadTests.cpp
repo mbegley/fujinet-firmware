@@ -60,3 +60,28 @@ TEST_CASE("bytes beyond the length asked for stay for the next read")
     CHECK(out == "ABC");
     CHECK(rx == "DE");
 }
+
+TEST_CASE("the interrupt poll's flag reaches the protocol")
+{
+    std::string rx, tx, sp;
+    ChunkProtocol proto(&rx, &tx, &sp, "");
+    NResponseBuffer response;
+    NParser parser(&proto, response);
+
+    parser.setFromInterrupt(true);
+    CHECK(proto.fromInterrupt);
+    parser.setFromInterrupt(false);
+    CHECK_FALSE(proto.fromInterrupt);
+
+    NParser unopened(nullptr, response);
+    unopened.setFromInterrupt(true);
+}
+
+TEST_CASE("a write on a parser with no protocol fails")
+{
+    NResponseBuffer response;
+    NParser unopened(nullptr, response);
+
+    std::string data = "A";
+    CHECK(unopened.write(data) != FUJI_ERROR::NONE);
+}

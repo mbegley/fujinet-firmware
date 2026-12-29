@@ -8,6 +8,7 @@
 
 #include "disk.h"
 #include "romMountStubs.h"
+#include "sioDiskStubs.h"
 
 namespace
 {
@@ -26,14 +27,16 @@ public:
     using sioDisk::sio_process;
 };
 
-// ATR keeps the three boot sectors at 128 bytes whatever the disk's sector size.
+// ATR keeps the three boot sectors at 128 bytes on a 256-byte disk.
 size_t sector_length(uint16_t sector, size_t sectorSize)
 {
-    return sector <= BOOT_SECTORS ? BOOT_SECTOR_SIZE : sectorSize;
+    return sectorSize == 256 && sector <= BOOT_SECTORS ? BOOT_SECTOR_SIZE : sectorSize;
 }
 
 size_t sector_offset(uint16_t sector, size_t sectorSize)
 {
+    if (sectorSize != 256)
+        return ATR_HEADER_SIZE + (sector - 1) * sectorSize;
     if (sector <= BOOT_SECTORS)
         return ATR_HEADER_SIZE + (sector - 1) * BOOT_SECTOR_SIZE;
     return ATR_HEADER_SIZE + BOOT_SECTORS * BOOT_SECTOR_SIZE + (sector - 4) * sectorSize;
@@ -54,9 +57,10 @@ std::vector<uint8_t> atr_image(uint16_t sectors, size_t sectorSize)
         uint8_t paragraphsHigh;
     } header;
     header.magic = 0x0296;
-    header.paragraphs = (uint16_t)(dataSize / 16);
+    uint32_t paragraphs = static_cast<uint32_t>(dataSize / 16);
+    header.paragraphs = static_cast<uint16_t>(paragraphs);
     header.sectorSize = (uint16_t)sectorSize;
-    header.paragraphsHigh = 0; // the test images are far under 1M
+    header.paragraphsHigh = static_cast<uint8_t>(paragraphs >> 16);
     memcpy(image.data(), &header, sizeof(header));
 
     for (uint16_t sector = 1; sector <= sectors; sector++)
@@ -84,6 +88,14 @@ void send(TestDisk &disk, fujiCommandID_t command, uint16_t sector)
     disk.sio_process(packet);
 }
 
+// For a command whose outcome is all that matters.
+Outcome send_command(TestDisk &disk, fujiCommandID_t command, uint16_t aux = 0)
+{
+    bus.reset();
+    send(disk, command, aux);
+    return bus.outcome;
+}
+
 std::optional<std::vector<uint8_t>> read_sector(TestDisk &disk, uint16_t sector)
 {
     bus.reset();
@@ -101,6 +113,37 @@ Outcome write_sector(TestDisk &disk, uint16_t sector, const std::vector<uint8_t>
     bus.incoming = data;
     send(disk, command, sector);
     return bus.outcome;
+}
+
+enum class PercomDensity : uint8_t
+{
+    FM = 0,
+    MFM = 4,
+};
+
+// The block as PERCOM READ sends it, multibyte fields big-endian.
+std::vector<uint8_t> percom_block(uint8_t tracks, uint16_t sectorsPerTrack, uint8_t sides,
+                                  PercomDensity density, uint16_t sectorSize)
+{
+    struct __attribute__((packed))
+    {
+        uint8_t tracks;
+        uint8_t stepRate = 1;
+        u16be_t sectorsPerTrack;
+        uint8_t sidesMinusOne;
+        PercomDensity density;
+        u16be_t sectorSize;
+        uint8_t drivePresent = 0xFF;
+        uint8_t reserved[3] = {};
+    } block;
+    block.tracks = tracks;
+    block.sectorsPerTrack = sectorsPerTrack;
+    block.sidesMinusOne = sides - 1;
+    block.density = density;
+    block.sectorSize = sectorSize;
+    std::vector<uint8_t> bytes(sizeof(block));
+    memcpy(bytes.data(), &block, sizeof(block));
+    return bytes;
 }
 
 std::vector<uint8_t> filled(size_t length, uint8_t value)

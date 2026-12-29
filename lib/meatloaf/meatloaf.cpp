@@ -1,3 +1,20 @@
+// Meatloaf - A Commodore 64/128 multi-device emulator
+// https://github.com/idolpx/meatloaf
+// Copyright(C) 2020 James Johnston
+//
+// Meatloaf is free software : you can redistribute it and/or modify
+// it under the terms of the GNU General Public License as published by
+// the Free Software Foundation, either version 3 of the License, or
+// (at your option) any later version.
+//
+// Meatloaf is distributed in the hope that it will be useful,
+// but WITHOUT ANY WARRANTY; without even the implied warranty of
+// MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
+// GNU General Public License for more details.
+//
+// You should have received a copy of the GNU General Public License
+// along with Meatloaf. If not, see <http://www.gnu.org/licenses/>.
+
 #include "meatloaf.h"
 
 #include "compat_dirent.h"
@@ -556,12 +573,12 @@ MFile* MFile::cd(std::string newDir)
     {
         //newDir = mstr::toUTF8( newDir );
 
-        // Add new directory to path
-        if ( !mstr::endsWith(url, "/") && newDir.size() )
-            url.push_back('/');
+        // Add new directory to path, leaving this file's own url as it is
+        std::string newUrl = url;
+        if ( !mstr::endsWith(newUrl, "/") && newDir.size() )
+            newUrl.push_back('/');
 
-        // Add new directory to path
-        MFile* newPath = MFSOwner::File(url + newDir);
+        MFile* newPath = MFSOwner::File(newUrl + newDir);
 
         if(mstr::endsWith(newDir, ".url", false)) {
             // we need to get actual url

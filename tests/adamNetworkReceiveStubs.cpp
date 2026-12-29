@@ -160,6 +160,7 @@ NetworkProtocolHTTP::NetworkProtocolHTTP(std::string *rx_buf, std::string *tx_bu
 NetworkProtocolHTTP::~NetworkProtocolHTTP() {}
 fujiError_t NetworkProtocolHTTP::set_channel_mode(netProtoHTTPChannelMode_t newMode) { return FUJI_ERROR::NONE; }
 off_t NetworkProtocolHTTP::seek(off_t offset, int whence) { return 0; }
+fujiError_t NetworkProtocolHTTP::read(unsigned short) { return FUJI_ERROR::NONE; }
 size_t NetworkProtocolHTTP::available() { return 0; }
 fujiError_t NetworkProtocolHTTP::rename(PeoplesUrlParser *url) { (void)url; return FUJI_ERROR::NONE; }
 fujiError_t NetworkProtocolHTTP::del(PeoplesUrlParser *url) { return FUJI_ERROR::NONE; }
@@ -210,6 +211,7 @@ off_t NParser::seek(off_t offset, int whence) { return -1; }
 error_is_true NParser::setQuery(const std::string &query) { RETURN_ERROR_AS_TRUE(); }
 error_is_true NParser::parse() { RETURN_ERROR_AS_TRUE(); }
 NetworkStatus NParser::status() { return {}; }
+void NParser::setFromInterrupt(bool fromInterrupt) {}
 error_is_true NParser::setQueryParam(uint8_t param) { RETURN_ERROR_AS_TRUE(); }
 error_is_true NParser::setLineEnding(const std::string &eol) { RETURN_ERROR_AS_TRUE(); }
 fujiError_t JSONParser::write(std::string &buffer) { return FUJI_ERROR::UNSPECIFIED; }

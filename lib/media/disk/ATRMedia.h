@@ -15,6 +15,9 @@ constexpr uint8_t ATR_BOOT_SECTORS = 3;
 class ATRMedia : public BlockMedia
 {
 public:
+    // A file of any name opens, since the header identifies an ATR.
+    static constexpr const char *extensions[] = {".atr"};
+
     // host reopens the image read-write for a high-score sector; may be nullptr.
     ATRMedia(const std::string &path, fnFile *handle, fujiHost *host, bool readOnly)
         : BlockMedia(path, handle), _host(host), _readOnly(readOnly) {}
@@ -29,6 +32,8 @@ public:
     error_is_true writeBlock(uint32_t block, const ByteBuffer &buffer) override;
 
     bool isReadOnly() const override { return _readOnly && _highScoreCount == 0; }
+
+    static success_is_true create(fnFile *file, uint16_t sectorSize, uint16_t numSectors);
 
 protected:
     error_is_true attach() override;

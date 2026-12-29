@@ -814,7 +814,16 @@ int32_t fnFTP::get_file_size(string path)
     }
 }
 
-fujiError_t fnFTP::open_file(string path, bool stor)
+bool fnFTP::can_restart()
+{
+    if (!control->connected())
+        return false;
+
+    REST(0);
+    return parse_response() == FUJI_ERROR::NONE && is_positive_intermediate_reply();
+}
+
+fujiError_t fnFTP::open_file(string path, bool stor, unsigned long offset)
 {
     if (!control->connected())
     {
@@ -834,6 +843,19 @@ fujiError_t fnFTP::open_file(string path, bool stor)
         }
         Debug_printf("fnFTP::open_file(%s, %s) could not get data port. Aborting.\n", path.c_str(), stor ? "STOR" : "RETR");
         return FUJI_ERROR::UNSPECIFIED;
+    }
+
+    if (offset > 0)
+    {
+        REST(offset);
+        if (parse_response() != FUJI_ERROR::NONE || !is_positive_intermediate_reply())
+        {
+            Debug_printf("Server cannot start at %lu. Response was: %s\r\n", offset, controlResponse.c_str());
+            data->stop();
+            if (_active_mode)
+                _active_server.stop();
+            return FUJI_ERROR::UNSPECIFIED;
+        }
     }
 
     // Do command
@@ -1090,6 +1112,19 @@ fujiError_t fnFTP::close()
     return res;
 }
 
+void fnFTP::end_transfer()
+{
+    // Close our end first: some servers wait for that before they reply.
+    data->stop();
+
+    if (_expect_control_response)
+    {
+        _expect_control_response = false;
+        if (parse_response() != FUJI_ERROR::NONE)
+            Debug_printf("fnFTP::end_transfer() - no 226: %s\r\n", controlResponse.c_str());
+    }
+}
+
 int fnFTP::status()
 {
     return _statusCode;
@@ -1102,8 +1137,20 @@ int fnFTP::data_available()
 
 fujiError_t fnFTP::data_connected()
 {
-    if (_expect_control_response && control->available())
-        _expect_control_response = parse_response() != FUJI_ERROR::NONE;
+    if (_expect_control_response)
+    {
+        // Any reply ends the transfer, also one that reports a failure
+        if (control->available())
+        {
+            parse_response();
+            _expect_control_response = false;
+        }
+        else if (!control->connected())
+        {
+            _statusCode = 421; // server went away without a reply
+            _expect_control_response = false;
+        }
+    }
     return (_expect_control_response || data->connected())
         ? FUJI_ERROR::UNSPECIFIED : FUJI_ERROR::NONE;
 }
@@ -1175,9 +1222,10 @@ int fnFTP::read_response_line(char *buf, int buflen)
     {
         if (control->available() == 0)
         {
-            if (--tmout_counter == 0)
+            // No reply can come from a server that hung up
+            if (!control->connected() || --tmout_counter == 0)
             {
-                Debug_printf("fnFTP::read_response_line() - Timeout waiting response\r\n");
+                Debug_printf("fnFTP::read_response_line() - No response\r\n");
                 return -1;
             }
             fnSystem.delay(50);
@@ -1455,6 +1503,12 @@ void fnFTP::RETR(string path)
 {
     Debug_printf("fnFTP::RETR(%s)\r\n",path.c_str());
     control->write("RETR " + path + "\r\n");
+}
+
+void fnFTP::REST(unsigned long offset)
+{
+    Debug_printf("fnFTP::REST(%lu)\r\n", offset);
+    control->write("REST " + std::to_string(offset) + "\r\n");
 }
 
 void fnFTP::CWD(string path)

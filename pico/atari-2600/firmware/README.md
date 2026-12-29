@@ -22,18 +22,18 @@ untouched.
   kernel's planes (`src/vcs_render.c`).
 - The ESP32 side is the `fujiversal-atari2600` board ([lib/bus/rs232/](../../../lib/bus/rs232/)
   over USB CDC).
-- Clients mirror `fuji_mailbox.h` by hand; `../tools/checkdefs.py` compares them, following its
-  include of `pico/common/include/fuji_mailbox_proto.h`. fujinet-config and the game ports call
-  it from their own builds.
+- fujinet-config and the game ports mirror `fuji_mailbox.h` by hand and run
+  `../tools/checkdefs.py` from their own builds to compare, following its include of
+  `pico/common/include/fuji_mailbox_proto.h`. fujinet-dbc-clients makes its equates from the header.
 
 ## Build
 `../build-cart.sh` builds `../build/fw-fujivcs_rp2354a/fujivcs.uf2`; it bakes
-`../build/config.bin` if present, else `../build/fujidir.bin`; `--baked` bakes
-`pico/roms/config-atari-2600.bin` and builds from `baked/`, and `--bake` refreshes `baked/`.
+`../build/config.bin` if fujinet-config's atari-2600/ is installed there, else
+`pico/roms/config-atari-2600.bin`; `FUJI_CONFIG_ROM=<file>` bakes another client. The
+Supercharger BIOS always comes from `pico/roms/arbios-atari-2600.bin`.
 `make -C host_test` runs the host tests, including the write-sampling model MAME cannot run.
-`../build.sh` assembles the 6502 test clients in `../testrom/` (Macro Assembler AS), and the
-Supercharger BIOS, `arbios.asm`, into `../build/gen/vcsarbios.h`; without it the cart build takes
-`baked/vcsarbios.h`. The pico cartridges workflow does all three. Not part of the ESP32 or FujiNet-PC builds.
+The 6502 test clients are in fujinet-dbc-clients' `atari-2600/`. The pico cartridges workflow
+does both. Not part of the ESP32 or FujiNet-PC builds.
 
 ## Notes
 - Emulation: `../emu/apply.sh <mame-tree>`, then
@@ -42,4 +42,4 @@ Supercharger BIOS, `arbios.asm`, into `../build/gen/vcsarbios.h`; without it the
   hotspots, so compare whole-window dumps only for flat images.
 - A hybrid is an F6 or F4 game whose last bank keeps the mailbox (`FN_R_BOARD` in
   `fuji_mailbox.h`). core1 serves it with its own loop, `src/vcs_hybrid.c`, and
-  `../testrom/fujihyb.asm` is the example.
+  fujinet-dbc-clients' `atari-2600/testrom/fujihyb.asm` is the example.

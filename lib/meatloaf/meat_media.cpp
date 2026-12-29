@@ -1,3 +1,20 @@
+// Meatloaf - A Commodore 64/128 multi-device emulator
+// https://github.com/idolpx/meatloaf
+// Copyright(C) 2020 James Johnston
+//
+// Meatloaf is free software : you can redistribute it and/or modify
+// it under the terms of the GNU General Public License as published by
+// the Free Software Foundation, either version 3 of the License, or
+// (at your option) any later version.
+//
+// Meatloaf is distributed in the hope that it will be useful,
+// but WITHOUT ANY WARRANTY; without even the implied warranty of
+// MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
+// GNU General Public License for more details.
+//
+// You should have received a copy of the GNU General Public License
+// along with Meatloaf. If not, see <http://www.gnu.org/licenses/>.
+
 #include "meat_media.h"
 
 #include <cinttypes>
@@ -166,7 +183,7 @@ uint32_t MMediaStream::readContainer(uint8_t *buf, uint32_t size)
 }
 uint32_t MMediaStream::writeContainer(uint8_t *buf, uint32_t size)
 {
-    return containerStream->read(buf, size);
+    return containerStream->write(buf, size);
 }
 
 uint8_t MMediaStream::read() 
@@ -192,9 +209,10 @@ uint32_t MMediaStream::read(uint8_t* buf, uint32_t size) {
     }
     else {
         // seekXXX not called - just pipe image bytes, so it can be i.e. copied verbatim
-        bytesRead = readContainer(buf, size);
+        bytesRead = readContainer(buf, std::min(size, available()));
     }
 
+    _last_read_empty = (bytesRead == 0);
     _position += bytesRead;
 
     return bytesRead;
@@ -262,11 +280,23 @@ uint32_t MMediaStream::seekFileSize( uint8_t start_track, uint8_t start_sector )
 {
     // Calculate file size
     Debug_print("Calculating file size...\r\n");
-    seekSector(start_track, start_sector);
+    if ( !seekSector(start_track, start_sector) )
+        return 0;
+
+    // A file can't have more blocks than its image, so a longer chain links back to itself
+    size_t max_blocks = containerStream->size() / block_size;
+    if ( max_blocks == 0 ) // size not known
+        max_blocks = UINT16_MAX;
 
     size_t blocks = 0; 
     do
     {
+        if ( blocks == max_blocks )
+        {
+            Debug_printv("Block chain has no end");
+            return 0;
+        }
+
         printf("t[%d] s[%d] b[%u]\r", start_track, start_sector, (unsigned) blocks);
         readContainer(&start_track, 1);
         readContainer(&start_sector, 1);

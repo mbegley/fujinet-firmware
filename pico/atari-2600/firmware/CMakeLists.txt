@@ -8,7 +8,7 @@ project(fujivcs C CXX ASM)
 pico_sdk_init()
 
 # vcs_font.h is generated from tools/vcsfont.py, the same source the host tests' reference
-# renderer reads, so the two cannot drift. Here rather than in build-cart.sh so a --baked
+# renderer reads, so the two cannot drift. Here rather than in build-cart.sh so the ESP32
 # build has it too.
 set(VCS_TOOLS ${CMAKE_CURRENT_LIST_DIR}/../tools)
 set(VCS_FONT_DIR ${CMAKE_CURRENT_BINARY_DIR}/vcsfont)
@@ -52,6 +52,9 @@ fujicart_firmware(${PROJECT_NAME}
 # (N+1) * 2K, with the claim 0xF0 from the end (FN_R_CLAIM in the fixed half)
 fujicart_configrom(${PROJECT_NAME} ROM config-atari-2600.bin
     CHECKS --blocks 2048 --claim=-0xF0)
+# the Supercharger BIOS the cart serves for AR games
+fujicart_rom(${PROJECT_NAME} ROM arbios-atari-2600.bin HEADER vcsarbios.h
+    ARGS --name vcsar_bios --size 2048)
 target_include_directories(${PROJECT_NAME} PRIVATE ${VCS_FONT_DIR})
 target_compile_definitions(${PROJECT_NAME} PRIVATE PICO_ENABLE_USB_RESET_VIA_BAUD_RATE=1
     VCS_CART_DEFER_PATH=1)

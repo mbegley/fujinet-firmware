@@ -187,7 +187,9 @@ TEST_CASE("the layout follows the drive the image's size was made for")
         {720, 128, 40, 1, 18, TrackEncoding::FM},
         {1040, 128, 40, 1, 26, TrackEncoding::MFM},
         {720, 256, 40, 1, 18, TrackEncoding::MFM},
+        {1440, 128, 40, 2, 18, TrackEncoding::FM},
         {1440, 256, 40, 2, 18, TrackEncoding::MFM},
+        {2880, 128, 80, 2, 18, TrackEncoding::FM},
         {2880, 256, 80, 2, 18, TrackEncoding::MFM},
         {4004, 128, 77, 2, 26, TrackEncoding::FM},
     };
@@ -294,5 +296,66 @@ TEST_CASE("a high-score sector can't be written without a host to reopen the ima
     auto disk = open_atr("game.atr", true);
     REQUIRE(disk != nullptr);
     CHECK(disk->writeBlock(4, ByteBuffer(128, 0x5C)).is_error());
+    remove_image();
+}
+
+TEST_CASE("a created ATR opens blank at the size it was asked for")
+{
+    for (uint16_t sectorSize : {128, 256, 512})
+    {
+        CAPTURE(sectorSize);
+        FILE *file = std::fopen(ATR_TEST_FILE, "w+b");
+        REQUIRE(file != nullptr);
+        REQUIRE(ATRMedia::create(file, sectorSize, 720).is_success());
+        std::fclose(file);
+        CHECK(file_contents().size() == sector_offset(720, sectorSize));
+
+        auto disk = open_atr("blank.atr");
+        REQUIRE(disk != nullptr);
+        REQUIRE(disk->blockCount() == 720);
+        ByteBuffer buffer;
+        for (uint32_t block : {0u, 3u, 719u})
+        {
+            CAPTURE(block);
+            REQUIRE(disk->readBlock(block, buffer).is_success());
+            CHECK(buffer == ByteBuffer(sector_length(block, sectorSize), 0));
+        }
+        remove_image();
+    }
+}
+
+// An SD card hands a new file clusters that still hold old data.
+TEST_CASE("a created ATR's boot sectors are blank even where the file held old data")
+{
+    for (uint16_t sectorSize : {128, 256, 512})
+    {
+        CAPTURE(sectorSize);
+        FILE *file = std::fopen(ATR_TEST_FILE, "w+b");
+        REQUIRE(file != nullptr);
+        std::vector<uint8_t> oldData(sector_offset(720, sectorSize), 0xA5);
+        REQUIRE(std::fwrite(oldData.data(), 1, oldData.size(), file) == oldData.size());
+        std::rewind(file);
+        REQUIRE(ATRMedia::create(file, sectorSize, 720).is_success());
+        std::fclose(file);
+
+        auto disk = open_atr("blank.atr");
+        REQUIRE(disk != nullptr);
+        ByteBuffer buffer;
+        for (uint32_t block : {0u, 1u, 2u})
+        {
+            CAPTURE(block);
+            REQUIRE(disk->readBlock(block, buffer).is_success());
+            CHECK(buffer == ByteBuffer(sector_length(block, sectorSize), 0));
+        }
+        remove_image();
+    }
+}
+
+TEST_CASE("an ATR isn't created with a sector size it can't open")
+{
+    FILE *file = std::fopen(ATR_TEST_FILE, "w+b");
+    REQUIRE(file != nullptr);
+    CHECK(ATRMedia::create(file, 384, 720).is_error());
+    std::fclose(file);
     remove_image();
 }

@@ -1,3 +1,20 @@
+// Meatloaf - A Commodore 64/128 multi-device emulator
+// https://github.com/idolpx/meatloaf
+// Copyright(C) 2020 James Johnston
+//
+// Meatloaf is free software : you can redistribute it and/or modify
+// it under the terms of the GNU General Public License as published by
+// the Free Software Foundation, either version 3 of the License, or
+// (at your option) any later version.
+//
+// Meatloaf is distributed in the hope that it will be useful,
+// but WITHOUT ANY WARRANTY; without even the implied warranty of
+// MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
+// GNU General Public License for more details.
+//
+// You should have received a copy of the GNU General Public License
+// along with Meatloaf. If not, see <http://www.gnu.org/licenses/>.
+
 // .D64, .D41 - 1541 disk image format
 //
 // https://vice-emu.sourceforge.io/vice_16.html#SEC408
@@ -128,20 +145,20 @@ public:
                 break;
 
             case 196608: // 40 tracks no errors
-                partitions[partition].block_allocation_map[0].end_track = 40;
+                setTrackCount(40);
                 break;
 
             case 197376: // 40 w/ errors
-                partitions[partition].block_allocation_map[0].end_track = 40;
+                setTrackCount(40);
                 error_info = true;
                 break;
 
             case 205312: // 42 tracks no errors
-                partitions[partition].block_allocation_map[0].end_track = 42;
+                setTrackCount(42);
                 break;
 
             case 206114: // 42 w/ errors
-                partitions[partition].block_allocation_map[0].end_track = 42;
+                setTrackCount(42);
                 error_info = true;
                 break;
         }
@@ -157,17 +174,7 @@ public:
         // of $90 to $A4. 64COPY and Star Commander let you select from several different 
         // types of extended disk formats you want to create/work with. 
 
-        // // DOLPHIN DOS
-        // partitions[0].block_allocation_map.push_back( 
-        //     {
-        //         18,     // track
-        //         0,      // sector
-        //         0xAC,   // offset
-        //         36,     // start_track
-        //         40,     // end_track
-        //         4       // byte_count
-        //     } 
-        // );
+        // DOLPHIN DOS is the one used, see setTrackCount()
 
         // // SPEED DOS
         // partitions[0].block_allocation_map.push_back( 
@@ -223,6 +230,16 @@ public:
     bool seekSector( uint8_t track, uint8_t sector, uint8_t offset = 0 ) override;
     bool seekSector( std::vector<uint8_t> trackSectorOffset ) override;
 
+    // In direct access mode the position is one within the current sector
+    bool seek( uint32_t pos ) override
+    {
+        if ( seekCalled || track == 0 )
+            return MMediaStream::seek(pos);
+
+        _position = pos;
+        return seekSector(track, sector, pos);
+    }
+
 
     uint16_t getSectorCount( uint16_t track )
     {
@@ -230,7 +247,23 @@ public:
     }
     uint16_t getTrackCount()
     {
-        return partitions[0].block_allocation_map[0].end_track;
+        return partitions[0].block_allocation_map.back().end_track;
+    }
+
+    // For an image with more than 35 tracks. The disk name follows the BAM of the first 35, so
+    // the BAM of the others is where DOLPHIN DOS has it.
+    void setTrackCount( uint8_t tracks )
+    {
+        partitions[0].block_allocation_map.push_back(
+            {
+                18,     // track
+                0,      // sector
+                0xAC,   // offset
+                36,     // start_track
+                tracks, // end_track
+                4       // byte_count
+            }
+        );
     }
 
     virtual bool seekPath(std::string path) override;

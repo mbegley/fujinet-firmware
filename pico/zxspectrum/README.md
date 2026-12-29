@@ -10,7 +10,7 @@ carries this firmware for the S3 to flash over PICOBOOT. Mounting slot 1 sends t
 Interface 2 cartridge (`.rom`, [lib/media/rom/](../../lib/media/rom/)), which the card then
 serves in place of the Spectrum's ROM.
 
-The window is 0000h-3FFFh, four 4K slots of the card's pages: the FujiNet ROM (`rom/`),
+The window is 0000h-3FFFh, four 4K slots of the card's pages: the FujiNet ROM,
 CONFIG, the mailbox, the cartridge and 128K of RAM. The card holds the internal ROM off with
 /ROMCS, or with /ROM1 OE and /ROM2 OE on a +2A or +3, which it recognizes by the ROM's first
 bytes. It answers ports 283Bh-2C3Bh (its pages, control, a text printer), the Kempston
@@ -36,17 +36,16 @@ Kempston port off.
 ## Build
 
 ```sh
-./build.sh                          # the ROM -> build/rom, test programs -> build/client
-./build-cart.sh [--baked]           # RP2354B firmware -> build/fw-*/fujizx.uf2
+./build-cart.sh                     # RP2354B firmware -> build/fw-*/fujizx.uf2
 make -C firmware/host_test          # host tests
 emu/apply.sh ~/Workspace/mame-zx    # the card into a MAME tree; its header has the make line
 ./run.sh basic [--model spec128] [--async] [--show]
 ./run.sh all
 ```
 
-`build.sh` needs z88dk (`$Z88DK`, default `~/Workspace/z88dk`). `build-cart.sh` bakes the
-CONFIG in `$FUJI_CONFIG`, else `build/config.bin`, else
-[config-zxspectrum.bin](../roms/config-zxspectrum.bin).
+`build-cart.sh` bakes the CONFIG in `$FUJI_CONFIG_ROM`, else `build/config.bin`, else
+[config-zxspectrum.bin](../roms/config-zxspectrum.bin). The rig takes the test programs and the
+ROM's fonts from fujinet-dbc-clients' `zxspectrum/build/`.
 
 `run.sh` runs `emu/scenarios/<name>.steps` in the MAME tree at `$MAME` (ROMs from `$ROMS`)
 against the fujinet-pc RS232 build in `$FNPC`, built with `FUJI_EOL="\r"`, on
@@ -55,16 +54,46 @@ against the fujinet-pc RS232 build in `$FNPC`, built with `FUJI_EOL="\r"`, on
 
 | Line | What it does |
 |---|---|
-| `; mount SLOT FILE[:rw]` | FILE from `build/client` or a path; `SD:PATH` is on the run's SD |
-| `; sd FILE...` | files from `build/client` on the run's SD, in `zx/run/`, in no slot |
+| `; mount SLOT FILE[:rw]` | FILE from the clients' `build/client` or a path; `SD:PATH` is on the run's SD |
+| `; sd FILE...` | files from the clients' `build/client` on the run's SD, in `zx/run/`, in no slot |
 | `; model DRIVER` | spectrum (default), spec128, specpls2, specpl2a or specpls3 |
 | `; ram 16k`, `; timeout SECS` | MAME's `-ram`; the run's limit, default 120 |
-| `; http`, `; echo` | FNTEST.TXT at 127.0.0.1:8071; a TCP echo on 8072 |
+| `; http`, `; echo` | FNTEST.TXT and `emu/http/`'s files at 127.0.0.1:8071; a TCP echo on 8072 |
 | `; printer MODEL`, `; printout CHECK` | fujinet-pc's printer; then `tools/prncheck.py` on what it printed |
 | `; snapcheck FILE KIND` | `tools/snapcheck.py` on a snapshot the run saved |
 | `; settings HEX` | the card's settings, as `%card` takes them: 08 is SpectraNet mode |
-| `; tnfs FILE...`, `; client PORT TEXT` | `tnfsd` on 16384 serving files from `build/client`, or `tools/tcpclient.py` sending TEXT to PORT, in a network namespace of the run's own |
+| `; tnfs FILE...`, `; client PORT TEXT` | `tnfsd` on 16384 serving files from the clients' `build/client`, or `tools/tcpclient.py` sending TEXT to PORT, in a network namespace of the run's own |
 | `; async` | always at real speed |
+
+## Harlequin-FN
+
+`./build-cart.sh fujizx_harlequin` builds the same firmware for Harlequin-FN, Don Superfo's
+Harlequin 128 with this card's circuit on the board
+([FujiNetWIFI/Superfo-Harlequin-128](https://github.com/FujiNetWIFI/Superfo-Harlequin-128)).
+There the RP also serves the system ROM and plays the AY-3-8910, unless a flash sits in Don's
+U2 socket (bridge JP_FLASH) or an AY in U54 (bridge JP_AY); the 74LVC165's RIGHT and FIRE read
+the two jumpers.
+
+A board brings its own pieces in `firmware/boards/<board>/`, which `boards/<board>.cmake`
+picks: `zx_board.h` (pins and the hooks `zx_card.h` calls: Don's decode, the ROM set, the AY's
+ports) and `zx_board_rp.h` (the hooks `main.c` calls: the ROM served on /ROMCS, the AY's
+writes, start-up), with its sources. The card's do nothing beyond its /ROM2 OE, so its build
+doesn't change.
+
+- **The ROM:** eight 64K sets at 1 MB in the RP's flash, as Don's 29F040 holds them;
+  `tools/mkromstore.py superfo_128_29F040.bin` makes the UF2 (`picotool load`). The set in use
+  is kept in the sector above them; holding the FujiNet button at power-on steps to the next
+  one. core1 drives
+  a ROM byte only while GP32 reads /ROMCS low, so special paging and an interface on the edge
+  that pages its own ROM in keep the RP off the bus.
+- **The paging:** Don's decode, not a 128K's or a +3's: A0 and A12 are not decoded and the lock
+  holds both 7FFD and 1FFD, on every ROM set (`test_harlequin`).
+- **The AY:** core1 answers FFFD on odd ports (the ULA owns the even ones) and stamps every
+  write for core0, which runs `zx_ay.c` at the AY's 1.7734 MHz / 32 into one PWM slice (GP44
+  right, GP45 left: the card's debug UART pins), mixed as Don's resistors mix A, B and C. Sound
+  lags the writes by 12 ms; a long flash write (a SpectraNet save) drops it for its length.
+- **Memory:** core0's code runs from flash to make room for the 64K set; core1, its state and
+  the ROMs it serves stay in SRAM (`checksram`).
 
 ## Notes
 

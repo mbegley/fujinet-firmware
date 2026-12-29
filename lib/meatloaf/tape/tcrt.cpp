@@ -1,3 +1,20 @@
+// Meatloaf - A Commodore 64/128 multi-device emulator
+// https://github.com/idolpx/meatloaf
+// Copyright(C) 2020 James Johnston
+//
+// Meatloaf is free software : you can redistribute it and/or modify
+// it under the terms of the GNU General Public License as published by
+// the Free Software Foundation, either version 3 of the License, or
+// (at your option) any later version.
+//
+// Meatloaf is distributed in the hope that it will be useful,
+// but WITHOUT ANY WARRANTY; without even the implied warranty of
+// MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
+// GNU General Public License for more details.
+//
+// You should have received a copy of the GNU General Public License
+// along with Meatloaf. If not, see <http://www.gnu.org/licenses/>.
+
 #include "tcrt.h"
 
 //#include "meat_broker.h"
@@ -137,18 +154,16 @@ uint32_t TCRTMStream::readFile(uint8_t* buf, uint32_t size) {
     {
         //Debug_printv("send load address[%4X]", _load_address);
 
-        buf[0] = _load_address[_position];
-        bytesRead = size;
-        // if ( size > 1 )
-        // {
-        //     buf[0] = m_load_address[0];
-        //     buf[1] = m_load_address[1];
-        //     bytesRead += containerStream->read(buf, size);
-        // }
+        // The load address isn't stored with the data, so send what is left of it on its own
+        while ( bytesRead < size && _position + bytesRead < 2 )
+        {
+            buf[bytesRead] = _load_address[_position + bytesRead];
+            bytesRead++;
+        }
     }
     else
     {
-        bytesRead += containerStream->read(buf, size);
+        bytesRead += containerStream->read(buf, std::min(size, available()));
     }
 
     return bytesRead;

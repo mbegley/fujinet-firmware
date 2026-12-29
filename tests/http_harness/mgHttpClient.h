@@ -20,13 +20,16 @@ struct FakeHttpRequest
     std::string method;
     std::string body;
     std::map<std::string, std::string> headers;
+    std::string url;
 };
 
 struct FakeHttpServer
 {
     std::vector<FakeHttpRequest> requests;
     int status = 200;
+    std::vector<int> statuses; // of the first requests, ahead of status
     std::string response;
+    std::map<std::string, std::string> response_headers;
 };
 
 extern FakeHttpServer fake_http;
@@ -41,7 +44,7 @@ public:
         DEPTH_INFINITY
     };
 
-    bool begin(std::string) { return true; }
+    bool begin(std::string url) { _url = url; return true; }
     void close() {}
 
     int GET() { return send("GET", nullptr, 0); }
@@ -72,19 +75,31 @@ public:
         return true;
     }
 
-    int get_header_count() { return 0; }
-    void create_empty_stored_headers(const std::vector<std::string> &) {}
+    int get_header_count() { return static_cast<int>(_stored.size()); }
+    const std::string get_header(const char *) { return ""; }
+    void create_empty_stored_headers(const std::vector<std::string> &names)
+    {
+        _stored.clear();
+        const auto &headers = fake_http.response_headers;
+        for (const auto &name : names)
+        {
+            auto header = headers.find(name);
+            _stored[name] = header == headers.end() ? "" : header->second;
+        }
+    }
     const std::map<std::string, std::string> &get_stored_headers() const { return _stored; }
 
 private:
     int send(const char *method, const char *data, int len)
     {
-        fake_http.requests.push_back({method, data ? std::string(data, len) : "", _headers});
+        size_t index = fake_http.requests.size();
+        fake_http.requests.push_back({method, data ? std::string(data, len) : "", _headers, _url});
         _done = true;
         _pos = 0;
-        return fake_http.status;
+        return index < fake_http.statuses.size() ? fake_http.statuses[index] : fake_http.status;
     }
 
+    std::string _url;
     std::map<std::string, std::string> _headers;
     std::map<std::string, std::string> _stored;
     bool _done = false;

@@ -1,6 +1,8 @@
 
 #include "fnFsFTP.h"
 
+#include <new>
+
 #include "compat_string.h"
 
 #include "../../include/debug.h"
@@ -12,8 +14,12 @@
 
 #include "fnSystem.h"
 #include "fnFileCache.h"
+#include "fnFileFTP.h"
 
 #define COPY_BLK_SIZE 4096
+
+// Smaller files are quick to download, and then need no new transfer per seek
+#define FTP_STREAM_MIN_SIZE 204800
 
 FileSystemFTP::FileSystemFTP()
 {
@@ -157,8 +163,38 @@ FILE  *FileSystemFTP::file_open(const char *path, const char *mode)
 #ifndef FNIO_IS_STDIO
 FileHandler *FileSystemFTP::filehandler_open(const char *path, const char *mode)
 {
-    FileHandler *fh = cache_file(path, mode);
-    return fh;
+    if (mode != nullptr && mode[0] == 'r' && strchr(mode, '+') == nullptr)
+    {
+        FileHandler *fh = FileCache::open(_url->getFullURL().c_str(), path, mode);
+        if (fh == nullptr)
+            fh = stream_file(path);
+        if (fh != nullptr)
+            return fh;
+    }
+    return cache_file(path, mode);
+}
+
+FileHandler *FileSystemFTP::stream_file(const char *path)
+{
+    if (ensure_connected().is_error())
+        return nullptr;
+
+    int32_t size = _ftp->get_file_size(path);
+    // 421: the server ended the idle connection
+    if (size < 0 && _ftp->status() == 421 && _ftp->reconnect() == FUJI_ERROR::NONE)
+        size = _ftp->get_file_size(path);
+    if (size < FTP_STREAM_MIN_SIZE)
+        return nullptr;
+
+    std::unique_ptr<fnFTP> ftp(new (std::nothrow) fnFTP());
+    if (ftp == nullptr
+        || ftp->login(_username, _password, _url->host,
+                      _url->port.empty() ? 21 : atoi(_url->port.c_str())) != FUJI_ERROR::NONE)
+    {
+        Debug_println("FileSystemFTP::stream_file - no second connection");
+        return nullptr;
+    }
+    return FileHandlerFTP::create(std::move(ftp), path, size);
 }
 
 // Read file from FTP path and write it to cache file
@@ -206,16 +242,19 @@ FileHandler *FileSystemFTP::cache_file(const char *path, const char *mode)
     while ( !cancel )
     {
         available = _ftp->data_available();
-        if (_ftp->data_connected() == FUJI_ERROR::NONE) // done
-            break;
 
         if (available == 0)
         {
+            // The server can finish while received data is still waiting to be
+            // read, so the transfer is done only when no data is left.
+            if (_ftp->data_connected() == FUJI_ERROR::NONE) // done
+                break;
+
             // No bytes in TCP receive buffer right now, but the data connection
             // is still open — the server is still sending.  Busy-wait on the
-            // data_connected() check at the top of the loop rather than exiting
-            // early.  Without this, large files that span multiple TCP segments
-            // get truncated when the receive window empties between bursts.
+            // data_connected() check above rather than exiting early.  Without
+            // this, large files that span multiple TCP segments get truncated
+            // when the receive window empties between bursts.
 #ifdef ESP_PLATFORM
             vTaskDelay(1);
 #endif
@@ -225,9 +264,6 @@ FileHandler *FileSystemFTP::cache_file(const char *path, const char *mode)
         {
             while (available > 0)
             {
-                if (_ftp->data_connected() == FUJI_ERROR::NONE) // done
-                    break;
-
                 // Read FTP data
                 int to_read = available > COPY_BLK_SIZE ? COPY_BLK_SIZE : available;
                 if (_ftp->read_file(buf, to_read) != FUJI_ERROR::NONE)
@@ -258,11 +294,20 @@ FileHandler *FileSystemFTP::cache_file(const char *path, const char *mode)
             cancel = true;
         }
     }
+
+    // Don't keep part of a file as if it were all of it
+    if (filesize != 0 && _ftp->status() >= 400)
+    {
+        Debug_printf("FileSystemFTP::cache_file - transfer failed, status %d\n", _ftp->status());
+        cancel = true;
+    }
+
     // Release copy buffer
     free(buf);
 
-    // Close FTP client
-    _ftp->close();
+    // Close the data connection and read the server's closing reply, so the
+    // next command does not get it
+    _ftp->end_transfer();
 
     if (cancel)
     {

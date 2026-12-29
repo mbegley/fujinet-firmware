@@ -1,7 +1,7 @@
 /* fuji_mailbox.h -- FujiNet cartridge mailbox layout for the Bally Astrocade.
  *
- * Shared by the RP2040 cart firmware, the MAME cart device and (mirrored by
- * hand) the Z80 client in fujilib.inc.
+ * Shared by the RP2040 cart firmware, the MAME cart device and the Z80
+ * clients, whose equates fujinet-dbc-clients makes from it.
  *
  * The cartridge port carries A0-A12, D0-D7, one pre-decoded Enable (asserted
  * for reads in 0x2000-0x3FFF) and power: no /RD, /WR or /IORQ. So both
@@ -104,7 +104,7 @@
  * undefined. Selecting page 1 low is harmless. RESET does not restore page 0,
  * so every selectable page should begin with the 7-byte sentinel header
  * (0x55, DW menu-link, DW name, DW start) whose start vector points at
- * high-half code that re-selects page 0; tools/mkbanked.py stamps this. */
+ * high-half code that re-selects page 0; fujinet-dbc-clients' mkbanked.py stamps this. */
 #define FN_HOT_BANK      0x80     /* + page: map image page into the low 4K  */
 #define FN_HOT_BANK_LAST 0xEF     /* 0xF0-0xFF stay reserved for special ops */
 #define FN_APP_PAGE_SIZE 0x1000

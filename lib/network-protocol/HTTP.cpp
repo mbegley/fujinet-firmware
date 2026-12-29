@@ -457,13 +457,29 @@ fujiError_t NetworkProtocolHTTP::status_file(NetworkStatus *status)
         if (resultCode == 0)
             http_transaction();
         status->connected = 0; // so that we always ask in this mode.
-        status->error = returned_header_cursor == collect_headers.size() && error == NDEV_STATUS::SUCCESS ? NDEV_STATUS::END_OF_FILE : error;
+        status->error = returned_header_cursor >= returned_headers.size() && error == NDEV_STATUS::SUCCESS ? NDEV_STATUS::END_OF_FILE : error;
         // Debug_printf("NetworkProtocolHTTP::status_file GH, s.rxBW: %d, s.conn: %d, s.err: %d\r\n", status->rxBytesWaiting, status->connected, status->error);
         return FUJI_ERROR::NONE;
     default:
         Debug_printf("ERROR: Unknown httpChannelMode: %d\r\n", httpChannelMode);
         return FUJI_ERROR::UNSPECIFIED;
     }
+}
+
+fujiError_t NetworkProtocolHTTP::read(unsigned short len)
+{
+    if (httpChannelMode != GET_HEADERS)
+        return NetworkProtocolFS::read(len);
+
+    // Headers are translated when they are collected; a second pass would double a CR LF.
+    if (resultCode == 0)
+        http_transaction();
+
+    const netProtoTranslation_t mode = translation_mode;
+    translation_mode = NETPROTO_TRANS::NONE;
+    const fujiError_t err = NetworkProtocolFS::read(len);
+    translation_mode = mode;
+    return err;
 }
 
 fujiError_t NetworkProtocolHTTP::read_file_handle(uint8_t *buf, unsigned short len)
@@ -489,9 +505,13 @@ fujiError_t NetworkProtocolHTTP::read_file_handle(uint8_t *buf, unsigned short l
 
 fujiError_t NetworkProtocolHTTP::read_file_handle_header(uint8_t *buf, unsigned short len)
 {
+    if (returned_header_cursor >= returned_headers.size())
+    {
+        error = NDEV_STATUS::END_OF_FILE;
+        return FUJI_ERROR::UNSPECIFIED;
+    }
     memcpy(buf, returned_headers[returned_header_cursor++].data(), len);
-    return returned_header_cursor > returned_headers.size()
-        ? FUJI_ERROR::UNSPECIFIED : FUJI_ERROR::NONE;
+    return FUJI_ERROR::NONE;
 }
 
 fujiError_t NetworkProtocolHTTP::read_file_handle_data(uint8_t *buf, unsigned short len)
@@ -753,8 +773,9 @@ void NetworkProtocolHTTP::http_transaction()
 #endif
 
         for (const auto& header_pair : client->get_stored_headers()) {
-            std::string header = header_pair.second + "\x9b"; // TODO: can we use platform specific value rather than ATARI default?
-            returned_headers.push_back(header);
+            std::string &header = returned_headers.emplace_back(header_pair.second);
+            netproto_translate_to_computer(header, translation_mode, native_eol);
+            header += native_eol;
         }
     }
 
@@ -952,7 +973,7 @@ size_t NetworkProtocolHTTP::available()
     case GET_HEADERS:
         if (resultCode == 0)
             http_transaction();
-        if (returned_header_cursor < collect_headers.size())
+        if (returned_header_cursor < returned_headers.size())
             avail = returned_headers[returned_header_cursor].size();
         break;
     default:

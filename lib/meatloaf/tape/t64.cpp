@@ -1,3 +1,20 @@
+// Meatloaf - A Commodore 64/128 multi-device emulator
+// https://github.com/idolpx/meatloaf
+// Copyright(C) 2020 James Johnston
+//
+// Meatloaf is free software : you can redistribute it and/or modify
+// it under the terms of the GNU General Public License as published by
+// the Free Software Foundation, either version 3 of the License, or
+// (at your option) any later version.
+//
+// Meatloaf is distributed in the hope that it will be useful,
+// but WITHOUT ANY WARRANTY; without even the implied warranty of
+// MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
+// GNU General Public License for more details.
+//
+// You should have received a copy of the GNU General Public License
+// along with Meatloaf. If not, see <http://www.gnu.org/licenses/>.
+
 #include "t64.h"
 
 //#include "meat_broker.h"
@@ -22,6 +39,14 @@ std::string T64MStream::decodeType(uint8_t file_type, bool show_hidden)
     return " " + type;
 }
 
+std::string T64MStream::entryName()
+{
+    // Names are padded with $20 (not $A0) at the end, and can have spaces within them
+    std::string name(entry.filename, sizeof(entry.filename));
+    name = name.substr(0, name.find('\0'));
+    return name.erase(name.find_last_not_of(' ') + 1);
+}
+
 bool T64MStream::seekEntry( std::string filename )
 {
     // Read Directory Entries
@@ -32,10 +57,7 @@ bool T64MStream::seekEntry( std::string filename )
         bool wildcard =  ( mstr::contains(filename, "*") || mstr::contains(filename, "?") );
         while ( seekEntry( index ) )
         {
-            std::string entryFilename = entry.filename;
-            uint8_t i = entryFilename.find_first_of(0x20); // (in PETASCII, padded with $20, not $A0)
-            entryFilename = entryFilename.substr(0, (i > 16 ? 16 : i));
-            //mstr::rtrimA0(entryFilename);
+            std::string entryFilename = entryName();
             entryFilename = mstr::toUTF8(entryFilename);
 
             Debug_printv("filename[%s] entry.filename[%s]", filename.c_str(), entryFilename.c_str());
@@ -98,18 +120,16 @@ uint32_t T64MStream::readFile(uint8_t* buf, uint32_t size) {
     {
         //Debug_printv("position[%d] load00[%d] load01[%d]", _position, _load_address[0], _load_address[1]);
 
-        buf[0] = _load_address[_position];
-        bytesRead = size;
-        // if ( size > 1 )
-        // {
-        //     buf[0] = m_load_address[0];
-        //     buf[1] = m_load_address[1];
-        //     bytesRead += containerStream->read(buf, size);
-        // }
+        // The load address isn't stored with the data, so send what is left of it on its own
+        while ( bytesRead < size && _position + bytesRead < 2 )
+        {
+            buf[bytesRead] = _load_address[_position + bytesRead];
+            bytesRead++;
+        }
     }
     else
     {
-        bytesRead += containerStream->read(buf, size);
+        bytesRead += containerStream->read(buf, std::min(size, available()));
     }
 
     return bytesRead;
@@ -205,10 +225,7 @@ MFile* T64MFile::getNextFileInDir() {
 
     if ( image->getNextImageEntry() )
     {
-        std::string filename = image->entry.filename;
-        uint8_t i = filename.find_first_of(0x20); // (in PETASCII, padded with $20, not $A0)
-        filename = filename.substr(0, (i > 16 ? 16 : i));
-        // mstr::rtrimA0(filename);
+        std::string filename = image->entryName();
         mstr::replaceAll(filename, "/", "\\");
         //Debug_printv( "entry[%s]", (streamFile->url + "/" + filename).c_str() );
         auto file = MFSOwner::File(streamFile->url + "/" + filename);

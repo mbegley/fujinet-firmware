@@ -195,6 +195,54 @@ target_include_directories(fnxml_query_tests PRIVATE
 add_test(NAME fnxml_query_tests COMMAND fnxml_query_tests)
 
 # ------------------------------------------------------------------------------
+# lib/fnjson: the text a JSON query returns.
+# ------------------------------------------------------------------------------
+add_executable(fnjson_tests
+    FnJSONTests.cpp
+    ${CMAKE_SOURCE_DIR}/lib/fnjson/fnjson.cpp
+    ${CMAKE_SOURCE_DIR}/lib/fntext/fn_sanitize.cpp
+    ${CMAKE_SOURCE_DIR}/lib/utils/string_utils.cpp
+    ${CMAKE_SOURCE_DIR}/lib/utils/utils.cpp
+    ${CMAKE_SOURCE_DIR}/lib/utils/U8Char.cpp
+    ${CMAKE_SOURCE_DIR}/lib/utils/punycode.cpp
+    ${CMAKE_SOURCE_DIR}/lib/compat/compat_gettimeofday.c
+    ${CMAKE_SOURCE_DIR}/components_pc/cJSON/cJSON.c
+    ${CMAKE_SOURCE_DIR}/components_pc/cJSON/cJSON_Utils.c
+)
+if(NOT CMAKE_SYSTEM_NAME STREQUAL "Darwin")
+  target_sources(fnjson_tests PRIVATE
+      ${CMAKE_SOURCE_DIR}/lib/compat/strlcpy.c
+      ${CMAKE_SOURCE_DIR}/lib/compat/strlcat.c
+  )
+endif()
+
+target_include_directories(fnjson_tests BEFORE PRIVATE
+    ${CMAKE_SOURCE_DIR}/tests/tcp_harness/    # replaces bus.h
+    ${CMAKE_SOURCE_DIR}/lib/fnjson/
+    ${CMAKE_SOURCE_DIR}/lib/network-protocol/
+    ${CMAKE_SOURCE_DIR}/lib/config/
+    ${CMAKE_SOURCE_DIR}/lib/device/
+    ${CMAKE_SOURCE_DIR}/lib/device/fujiDevice/
+    ${CMAKE_SOURCE_DIR}/lib/device/FujiDiskDrive/
+    ${CMAKE_SOURCE_DIR}/lib/utils/
+    ${CMAKE_SOURCE_DIR}/lib/sam/
+    ${CMAKE_SOURCE_DIR}/lib/compat/
+    ${CMAKE_SOURCE_DIR}/include/
+    ${CMAKE_SOURCE_DIR}/components_pc/        # doctest
+    ${CMAKE_SOURCE_DIR}/components_pc/cJSON/
+    ${CMAKE_SOURCE_DIR}/components_pc/libsmb2/include/   # asprintf.h on Windows
+    ${MBEDTLS_INCLUDE_DIR}
+)
+target_compile_definitions(fnjson_tests PRIVATE UNIT_TESTS)
+target_compile_options(fnjson_tests PRIVATE -U${FUJINET_BUILD_PLATFORM})
+target_link_libraries(fnjson_tests PRIVATE ${CRYPTO_LIBS})
+if(WIN32)
+  target_link_libraries(fnjson_tests PRIVATE ws2_32 bcrypt)
+endif()
+
+add_test(NAME fnjson_tests COMMAND fnjson_tests)
+
+# ------------------------------------------------------------------------------
 # lib/image: the decoders, resampler and the indexed screen format, checked against
 # golden packet CRCs. Links alone: no bus, network or config. The golden bytes assume no fused
 # multiply-add, so -ffp-contract=off, as for the library itself.
@@ -211,8 +259,10 @@ add_library(image_lib STATIC
     ${CMAKE_SOURCE_DIR}/lib/image/ImageMemory.cpp
     ${CMAKE_SOURCE_DIR}/lib/image/ImageReader.cpp
     ${CMAKE_SOURCE_DIR}/lib/image/ImageSpec.cpp
+    ${CMAKE_SOURCE_DIR}/lib/image/InverseColorMatcher.cpp
     ${CMAKE_SOURCE_DIR}/lib/image/image_formats.cpp
     ${CMAKE_SOURCE_DIR}/lib/image/IndexedFormat.cpp
+    ${CMAKE_SOURCE_DIR}/lib/image/AdaptivePaletteFormat.cpp
     ${CMAKE_SOURCE_DIR}/lib/image/IndexedSettings.cpp
     ${CMAKE_SOURCE_DIR}/lib/image/LevelHistogram.cpp
     ${CMAKE_SOURCE_DIR}/lib/image/PackedRows.cpp
@@ -220,6 +270,8 @@ add_library(image_lib STATIC
     ${CMAKE_SOURCE_DIR}/lib/image/JPEGHeader.cpp
     ${CMAKE_SOURCE_DIR}/lib/image/JPEGMarker.cpp
     ${CMAKE_SOURCE_DIR}/lib/image/JPEGReducedDecoder.cpp
+    ${CMAKE_SOURCE_DIR}/lib/image/MedianCut.cpp
+    ${CMAKE_SOURCE_DIR}/lib/image/CellFormat.cpp
     ${CMAKE_SOURCE_DIR}/lib/image/PictureFit.cpp
     ${CMAKE_SOURCE_DIR}/lib/image/PNGDecoder.cpp
     ${CMAKE_SOURCE_DIR}/lib/image/PaletteQuantizer.cpp
@@ -227,12 +279,36 @@ add_library(image_lib STATIC
     ${CMAKE_SOURCE_DIR}/lib/image/SpecSettings.cpp
     ${CMAKE_SOURCE_DIR}/lib/image/SpecText.cpp
     ${CMAKE_SOURCE_DIR}/lib/image/atari/AtariPalette.cpp
+    ${CMAKE_SOURCE_DIR}/lib/image/atari/VBXEFormat.cpp
+    ${CMAKE_SOURCE_DIR}/lib/image/apple/AppleFormat.cpp
+    ${CMAKE_SOURCE_DIR}/lib/image/apple/AppleHiresSink.cpp
+    ${CMAKE_SOURCE_DIR}/lib/image/apple/AppleLoresPalette.cpp
+    ${CMAKE_SOURCE_DIR}/lib/image/msdos/CGAFormat.cpp
+    ${CMAKE_SOURCE_DIR}/lib/image/msdos/CGAPalette.cpp
+    ${CMAKE_SOURCE_DIR}/lib/image/msdos/CGARows.cpp
+    ${CMAKE_SOURCE_DIR}/lib/image/msdos/VGAFormat.cpp
+    ${CMAKE_SOURCE_DIR}/lib/image/tms9918/TMS9918Screen.cpp
+    ${CMAKE_SOURCE_DIR}/lib/image/tms9918/TMS9918Palette.cpp
+    ${CMAKE_SOURCE_DIR}/lib/image/v9938/V9938Palette.cpp
+    ${CMAKE_SOURCE_DIR}/lib/image/v9938/Screen5Format.cpp
+    ${CMAKE_SOURCE_DIR}/lib/image/v9938/Screen8Format.cpp
+    ${CMAKE_SOURCE_DIR}/lib/image/zxspectrum/ZXSpectrumScreen.cpp
+    ${CMAKE_SOURCE_DIR}/lib/image/zxspectrum/ZXSpectrumPalette.cpp
+    ${CMAKE_SOURCE_DIR}/lib/image/c64/C64Screen.cpp
+    ${CMAKE_SOURCE_DIR}/lib/image/c64/C64Palette.cpp
     ${CMAKE_SOURCE_DIR}/lib/utils/string_view_utils.cpp
 )
 target_include_directories(image_lib PUBLIC
     ${CMAKE_SOURCE_DIR}/include/         # global_types.h
     ${CMAKE_SOURCE_DIR}/lib/image/
     ${CMAKE_SOURCE_DIR}/lib/image/atari/
+    ${CMAKE_SOURCE_DIR}/lib/image/coco/
+    ${CMAKE_SOURCE_DIR}/lib/image/apple/
+    ${CMAKE_SOURCE_DIR}/lib/image/msdos/
+    ${CMAKE_SOURCE_DIR}/lib/image/tms9918/
+    ${CMAKE_SOURCE_DIR}/lib/image/v9938/
+    ${CMAKE_SOURCE_DIR}/lib/image/zxspectrum/
+    ${CMAKE_SOURCE_DIR}/lib/image/c64/
     ${CMAKE_SOURCE_DIR}/lib/utils/
 )
 target_compile_options(image_lib PRIVATE -ffp-contract=off)
@@ -247,6 +323,17 @@ target_compile_options(image_tests PRIVATE -ffp-contract=off)
 target_link_libraries(image_tests PRIVATE image_lib)
 
 add_test(NAME image_tests COMMAND image_tests)
+
+# The other platforms' screen presets, which a build of any platform can run.
+add_executable(image_format_tests ImageFormatTests.cpp)
+target_include_directories(image_format_tests PRIVATE
+    ${CMAKE_SOURCE_DIR}/components_pc/   # doctest
+)
+target_compile_definitions(image_format_tests PRIVATE IMAGE_CORPUS_DIR="${CMAKE_CURRENT_SOURCE_DIR}/image_corpus")
+target_compile_options(image_format_tests PRIVATE -ffp-contract=off)
+target_link_libraries(image_format_tests PRIVATE image_lib)
+
+add_test(NAME image_format_tests COMMAND image_format_tests)
 
 # ------------------------------------------------------------------------------
 # Calendar date arithmetic and event-draft parsing. fn_time and calendar_draft
@@ -1002,8 +1089,10 @@ if(FUJINET_TARGET STREQUAL "ATARI")
   add_library(sio_network_stubs OBJECT
     sioNetworkStubs.cpp
     channelStubs.cpp
+    ${CMAKE_SOURCE_DIR}/lib/device/NDevice/ImageParser.cpp
     ${CMAKE_SOURCE_DIR}/lib/device/NDevice/NDevice.cpp
     ${CMAKE_SOURCE_DIR}/lib/device/NDevice/NResponseBuffer.cpp
+    ${CMAKE_SOURCE_DIR}/lib/device/NDevice/ParserWorker.cpp
     ${CMAKE_SOURCE_DIR}/lib/device/sio/sioNetwork.cpp
     ${CMAKE_SOURCE_DIR}/lib/utils/peoples_url_parser.cpp
     ${CMAKE_SOURCE_DIR}/lib/utils/string_utils.cpp
@@ -1018,7 +1107,8 @@ if(FUJINET_TARGET STREQUAL "ATARI")
       ${CMAKE_SOURCE_DIR}/lib/compat/strlcpy.c
     )
   endif()
-  target_link_libraries(sio_network_stubs PUBLIC ${MBEDCRYPTO_STATIC_LIB})
+  find_package(Threads REQUIRED) # ParserWorker
+  target_link_libraries(sio_network_stubs PUBLIC ${MBEDCRYPTO_STATIC_LIB} image_lib Threads::Threads)
   if(CMAKE_SYSTEM_NAME STREQUAL "Windows")
     target_include_directories(sio_network_stubs PRIVATE
       ${CMAKE_SOURCE_DIR}/components_pc/libsmb2/include/   # asprintf.h
@@ -1073,11 +1163,8 @@ if(FUJINET_TARGET STREQUAL "ATARI")
   target_link_libraries(sio_network_tests PRIVATE sio_network_stubs)
   add_test(NAME sio_network_tests COMMAND sio_network_tests)
 
-  # Disk images through the real sioDisk: mount, then the READ, PUT, and WRITE
-  # commands the bus hands it, on in-memory ATR images.
-  add_executable(sio_disk_tests
-    SIODiskTests.cpp
-    SIOCassetteTests.cpp
+  # What a test of sioDisk links, apart from its clock.
+  set(SIO_DISK_SOURCES
     sioDiskStubs.cpp
     hostStubs.cpp
     channelStubs.cpp
@@ -1104,11 +1191,21 @@ if(FUJINET_TARGET STREQUAL "ATARI")
     ${CMAKE_SOURCE_DIR}/lib/hardware/IOChannel.cpp
   )
   if(NOT CMAKE_SYSTEM_NAME STREQUAL "Darwin")
-    target_sources(sio_disk_tests PRIVATE
+    list(APPEND SIO_DISK_SOURCES
         ${CMAKE_SOURCE_DIR}/lib/compat/strlcpy.c
         ${CMAKE_SOURCE_DIR}/lib/compat/strlcat.c
     )
   endif()
+
+  # Disk images through the real sioDisk: mount, then the commands the bus hands
+  # it, on in-memory images.
+  add_executable(sio_disk_tests
+    SIODiskTests.cpp
+    SIODiskCommandTests.cpp
+    SIOCassetteTests.cpp
+    sioClockStubs.cpp
+    ${SIO_DISK_SOURCES}
+  )
   target_compile_definitions(sio_disk_tests PRIVATE UNIT_TESTS FLASH_SPIFFS)
   target_include_directories(sio_disk_tests PRIVATE
     ${CMAKE_SOURCE_DIR}/include/
@@ -1154,14 +1251,9 @@ if(FUJINET_TARGET STREQUAL "ATARI")
   endif()
   add_test(NAME sio_disk_tests COMMAND sio_disk_tests)
 
-  # The ATX drive emulation, on a clock the tests turn by hand.
-  add_executable(atx_drive_tests
-    ATXDriveTests.cpp
-    ${CMAKE_SOURCE_DIR}/lib/media/atari/diskType.cpp
-    ${CMAKE_SOURCE_DIR}/lib/media/atari/diskTypeAtx.cpp
-  )
-  target_compile_definitions(atx_drive_tests PRIVATE UNIT_TESTS FNIO_IS_STDIO)
-  # diskTypeAtx.cpp includes the SIO disk drive's header, and through it the bus.
+  # The ATX drive emulation through sioDisk, on a clock the tests turn by hand.
+  add_executable(atx_drive_tests ATXDriveTests.cpp ${SIO_DISK_SOURCES})
+  target_compile_definitions(atx_drive_tests PRIVATE UNIT_TESTS FLASH_SPIFFS)
   get_target_property(SIO_DISK_INCLUDES sio_disk_tests INCLUDE_DIRECTORIES)
   target_include_directories(atx_drive_tests PRIVATE ${SIO_DISK_INCLUDES})
   if(WIN32)
@@ -1170,7 +1262,8 @@ if(FUJINET_TARGET STREQUAL "ATARI")
   add_test(NAME atx_drive_tests COMMAND atx_drive_tests)
 
   # The shared NDevice on its own; ATARI-only only because the stubs are.
-  add_executable(ndevice_tests NDeviceTests.cpp NResponseBufferTests.cpp)
+  add_executable(ndevice_tests NDeviceTests.cpp NResponseBufferTests.cpp ImageParserTests.cpp)
+  target_compile_definitions(ndevice_tests PRIVATE IMAGE_CORPUS_DIR="${CMAKE_CURRENT_SOURCE_DIR}/image_corpus")
   target_link_libraries(ndevice_tests PRIVATE sio_network_stubs)
   add_test(NAME ndevice_tests COMMAND ndevice_tests)
 
@@ -1247,11 +1340,15 @@ if(FUJINET_TARGET STREQUAL "ADAM")
     AdamNetworkReceiveTests.cpp
     adamNetworkReceiveStubs.cpp
     channelStubs.cpp
+    ${CMAKE_SOURCE_DIR}/lib/device/NDevice/ImageParser.cpp
     ${CMAKE_SOURCE_DIR}/lib/device/NDevice/NDevice.cpp
     ${CMAKE_SOURCE_DIR}/lib/device/NDevice/NResponseBuffer.cpp
+    ${CMAKE_SOURCE_DIR}/lib/device/NDevice/ParserWorker.cpp
     ${CMAKE_SOURCE_DIR}/lib/device/adamnet/adamNetwork.cpp
     ${CMAKE_SOURCE_DIR}/lib/bus/adamnet/FujiAdamPacket.cpp
   )
+  find_package(Threads REQUIRED)
+  target_link_libraries(adam_network_receive_tests PRIVATE image_lib Threads::Threads)
   target_include_directories(adam_network_receive_tests PRIVATE
     ${CMAKE_SOURCE_DIR}/include/
     ${CMAKE_SOURCE_DIR}/lib/
@@ -1656,12 +1753,19 @@ endif()
 # Disk images through the real iecDrive: mount, then the OPEN, READ, WRITE, and
 # CLOSE the bus hands it on a channel, on in-memory D64 images read through
 # Meatloaf.
+#
+# IECNetworkTests.cpp shares its bus: the reply to a network write.
 # ------------------------------------------------------------------------------
 if(FUJINET_TARGET STREQUAL "IEC")
   add_executable(iec_disk_tests
     IECDiskTests.cpp
+    IECMemoryReadTests.cpp
     iecDiskStubs.cpp
+    IECNetworkTests.cpp
+    IECMemoryWriteTests.cpp
+    ${CMAKE_SOURCE_DIR}/lib/device/iec/iecNetwork.cpp
     channelStubs.cpp
+    IECSaveTests.cpp
     ${CMAKE_SOURCE_DIR}/lib/device/iec/drive.cpp
     ${CMAKE_SOURCE_DIR}/lib/bus/iec/IECFileDevice.cpp
     ${CMAKE_SOURCE_DIR}/lib/bus/iec/IECDevice.cpp
@@ -1706,6 +1810,8 @@ if(FUJINET_TARGET STREQUAL "IEC")
     ${CMAKE_SOURCE_DIR}/lib/device/iec/
     ${CMAKE_SOURCE_DIR}/lib/bus/iec/
     ${CMAKE_SOURCE_DIR}/lib/meatloaf/
+    ${CMAKE_SOURCE_DIR}/lib/device/NDevice/
+    ${CMAKE_SOURCE_DIR}/lib/network-protocol/
     ${CMAKE_SOURCE_DIR}/lib/media/cbm/
     ${CMAKE_SOURCE_DIR}/components_pc/libsmb2/include/   # asprintf.h on Windows
     ${ROM_MOUNT_TEST_INCLUDES}
@@ -1765,6 +1871,18 @@ target_include_directories(webdav_methods_tests PRIVATE
 
 add_test(NAME webdav_methods_tests COMMAND webdav_methods_tests)
 
+add_executable(webdav_util_tests
+    WebDavUtilTests.cpp
+    ${CMAKE_SOURCE_DIR}/lib/http/webdav/dav_util.cpp
+)
+
+target_include_directories(webdav_util_tests PRIVATE
+    ${CMAKE_SOURCE_DIR}/lib/http/webdav/
+    ${CMAKE_SOURCE_DIR}/components_pc/             # doctest
+)
+
+add_test(NAME webdav_util_tests COMMAND webdav_util_tests)
+
 # Files moving through the ESP-only WebDAV server (#1839), over the real
 # lib/http/webdav and Meatloaf FlashMFile code. Meatloaf does not compile on
 # a host, so webdav_transfer_test.py mirrors the needed sources into the
@@ -1793,6 +1911,85 @@ target_include_directories(apple_gcr_codec_tests PRIVATE
     ${CMAKE_SOURCE_DIR}/components_pc/   # doctest
 )
 add_test(NAME apple_gcr_codec_tests COMMAND apple_gcr_codec_tests)
+
+# ------------------------------------------------------------------------------
+# afpfs-ng (AFP client).
+# ------------------------------------------------------------------------------
+# afpfs-ng's gcrypt shim (MbedTLS bignum and MD5, CAST5, random) against
+# published vectors.
+add_executable(afp_gcrypt_tests
+    AfpGcryptTests.cpp
+    ${CMAKE_SOURCE_DIR}/components/afpfs-ng/esp32/gcrypt.c
+    ${CMAKE_SOURCE_DIR}/components/afpfs-ng/esp32/cast5.c
+    ${CMAKE_SOURCE_DIR}/components/afpfs-ng/esp32/afp_random.c
+)
+target_include_directories(afp_gcrypt_tests PRIVATE
+    ${CMAKE_SOURCE_DIR}/components/afpfs-ng/esp32/
+    ${MBEDTLS_INCLUDE_DIR}
+    ${CMAKE_SOURCE_DIR}/components_pc/   # doctest
+)
+target_link_libraries(afp_gcrypt_tests PRIVATE ${MBEDCRYPTO_STATIC_LIB} pthread)
+if(WIN32)
+  target_link_libraries(afp_gcrypt_tests PRIVATE bcrypt)
+endif()
+add_test(NAME afp_gcrypt_tests COMMAND afp_gcrypt_tests)
+
+# afpfs-ng MacRoman to UTF-8. macroman.c stands alone.
+add_executable(afp_macroman_tests
+    AfpMacRomanTests.cpp
+    ${CMAKE_SOURCE_DIR}/components/afpfs-ng/lib/macroman.c
+)
+target_include_directories(afp_macroman_tests PRIVATE
+    ${CMAKE_SOURCE_DIR}/components/afpfs-ng/lib/
+    ${CMAKE_SOURCE_DIR}/components_pc/   # doctest
+)
+add_test(NAME afp_macroman_tests COMMAND afp_macroman_tests)
+
+# afpfs-ng linked as a whole on the host.
+add_executable(afp_uam_tests AfpUamTests.cpp)
+target_include_directories(afp_uam_tests PRIVATE
+    ${CMAKE_SOURCE_DIR}/components_pc/   # doctest
+)
+target_link_libraries(afp_uam_tests PRIVATE afpfs_fn)
+add_test(NAME afp_uam_tests COMMAND afp_uam_tests)
+
+add_executable(afp_loop_tests AfpLoopTests.cpp)
+target_include_directories(afp_loop_tests PRIVATE
+    ${CMAKE_SOURCE_DIR}/components_pc/   # doctest
+)
+target_link_libraries(afp_loop_tests PRIVATE afpfs_fn)
+add_test(NAME afp_loop_tests COMMAND afp_loop_tests)
+
+# afpfs-ng socket wrappers: errors through errno, no SIGPIPE.
+add_executable(afp_socket_tests AfpSocketTests.cpp)
+target_include_directories(afp_socket_tests PRIVATE
+    ${CMAKE_SOURCE_DIR}/components/afpfs-ng/lib/
+    ${CMAKE_SOURCE_DIR}/components_pc/   # doctest
+)
+if(WIN32)
+  target_link_libraries(afp_socket_tests PRIVATE ws2_32)
+endif()
+add_test(NAME afp_socket_tests COMMAND afp_socket_tests)
+
+# afpfs-ng's server list, over loopback sockets.
+add_executable(afp_server_list_tests
+    AfpServerListTests.cpp
+    AfpServerListHelper.c
+)
+target_include_directories(afp_server_list_tests PRIVATE
+    ${CMAKE_SOURCE_DIR}/components/afpfs-ng/lib/
+    ${CMAKE_SOURCE_DIR}/components_pc/   # doctest
+)
+target_link_libraries(afp_server_list_tests PRIVATE afpfs_fn)
+if(WIN32)
+  # The helper reads the library's own headers, so it needs the same shims.
+  set_source_files_properties(AfpServerListHelper.c PROPERTIES
+      INCLUDE_DIRECTORIES "${CMAKE_SOURCE_DIR}/components/afpfs-ng/win32;${CMAKE_SOURCE_DIR}/components/afpfs-ng/win32/include"
+      COMPILE_OPTIONS "-include;${CMAKE_SOURCE_DIR}/components/afpfs-ng/win32/win32_compat.h"
+  )
+endif()
+add_test(NAME afp_server_list_tests COMMAND afp_server_list_tests)
+set_tests_properties(afp_server_list_tests PROPERTIES TIMEOUT 60)
 
 # ------------------------------------------------------------------------------
 # Atari cassette rewind: record durations (lib/media/atari/casTape.h), and the
@@ -2100,6 +2297,110 @@ endif()
 add_test(NAME http_protocol_tests COMMAND http_protocol_tests)
 
 # ------------------------------------------------------------------------------
+# N: S3: whose credentials sign, how listed names decode; http_harness/ records
+# each request.
+# ------------------------------------------------------------------------------
+add_executable(s3_protocol_tests
+    S3ProtocolTests.cpp
+    ${CMAKE_SOURCE_DIR}/lib/network-protocol/S3.cpp
+    ${CMAKE_SOURCE_DIR}/lib/fntext/fn_sanitize.cpp
+    ${CMAKE_SOURCE_DIR}/lib/network-protocol/FS.cpp
+    ${CMAKE_SOURCE_DIR}/lib/network-protocol/Protocol.cpp
+    ${CMAKE_SOURCE_DIR}/lib/network-protocol/TCP.cpp      # Protocol.cpp casts to it
+    ${CMAKE_SOURCE_DIR}/lib/encoding/hash.cpp
+    ${CMAKE_SOURCE_DIR}/lib/utils/peoples_url_parser.cpp
+    ${CMAKE_SOURCE_DIR}/lib/utils/string_utils.cpp
+    ${CMAKE_SOURCE_DIR}/lib/utils/utils.cpp
+    ${CMAKE_SOURCE_DIR}/lib/utils/U8Char.cpp
+    ${CMAKE_SOURCE_DIR}/lib/utils/punycode.cpp
+    ${CMAKE_SOURCE_DIR}/lib/compat/compat_inet.c
+    ${CMAKE_SOURCE_DIR}/lib/compat/compat_gettimeofday.c
+)
+if(NOT CMAKE_SYSTEM_NAME STREQUAL "Darwin")
+  target_sources(s3_protocol_tests PRIVATE
+      ${CMAKE_SOURCE_DIR}/lib/compat/strlcpy.c
+      ${CMAKE_SOURCE_DIR}/lib/compat/strlcat.c
+  )
+endif()
+
+target_include_directories(s3_protocol_tests BEFORE PRIVATE
+    ${CMAKE_SOURCE_DIR}/tests/http_harness/   # first: replaces mgHttpClient.h
+    ${CMAKE_SOURCE_DIR}/tests/tcp_harness/    # replaces fnTcpClient.h, fnTcpServer.h, bus.h
+    ${CMAKE_SOURCE_DIR}/lib/network-protocol/
+    ${CMAKE_SOURCE_DIR}/lib/config/
+    ${CMAKE_SOURCE_DIR}/lib/device/
+    ${CMAKE_SOURCE_DIR}/lib/device/fujiDevice/
+    ${CMAKE_SOURCE_DIR}/lib/device/FujiDiskDrive/
+    ${CMAKE_SOURCE_DIR}/lib/utils/
+    ${CMAKE_SOURCE_DIR}/lib/sam/
+    ${CMAKE_SOURCE_DIR}/lib/compat/
+    ${CMAKE_SOURCE_DIR}/include/
+    ${CMAKE_SOURCE_DIR}/components_pc/        # doctest
+    ${CMAKE_SOURCE_DIR}/components_pc/libsmb2/include/   # asprintf.h on Windows
+    ${MBEDTLS_INCLUDE_DIR}
+)
+target_compile_definitions(s3_protocol_tests PRIVATE UNIT_TESTS)
+target_compile_options(s3_protocol_tests PRIVATE -U${FUJINET_BUILD_PLATFORM})
+target_link_libraries(s3_protocol_tests PRIVATE ${CRYPTO_LIBS})
+if(WIN32)
+  target_link_libraries(s3_protocol_tests PRIVATE ws2_32 bcrypt)
+endif()
+
+add_test(NAME s3_protocol_tests COMMAND s3_protocol_tests)
+
+# ------------------------------------------------------------------------------
+# The events an N: ICAL view lists; http_harness/ serves the feed.
+# ------------------------------------------------------------------------------
+add_executable(ical_protocol_tests
+    ICALProtocolTests.cpp
+    ${CMAKE_SOURCE_DIR}/lib/network-protocol/ICAL.cpp
+    ${CMAKE_SOURCE_DIR}/lib/network-protocol/Calendar.cpp
+    ${CMAKE_SOURCE_DIR}/lib/network-protocol/calendar_draft.cpp
+    ${CMAKE_SOURCE_DIR}/lib/network-protocol/FS.cpp
+    ${CMAKE_SOURCE_DIR}/lib/network-protocol/Protocol.cpp
+    ${CMAKE_SOURCE_DIR}/lib/network-protocol/TCP.cpp      # Protocol.cpp casts to it
+    ${CMAKE_SOURCE_DIR}/lib/utils/fn_time.cpp
+    ${CMAKE_SOURCE_DIR}/lib/utils/peoples_url_parser.cpp
+    ${CMAKE_SOURCE_DIR}/lib/utils/string_utils.cpp
+    ${CMAKE_SOURCE_DIR}/lib/utils/utils.cpp
+    ${CMAKE_SOURCE_DIR}/lib/utils/U8Char.cpp
+    ${CMAKE_SOURCE_DIR}/lib/utils/punycode.cpp
+    ${CMAKE_SOURCE_DIR}/lib/compat/compat_inet.c
+    ${CMAKE_SOURCE_DIR}/lib/compat/compat_gettimeofday.c
+)
+if(NOT CMAKE_SYSTEM_NAME STREQUAL "Darwin")
+  target_sources(ical_protocol_tests PRIVATE
+      ${CMAKE_SOURCE_DIR}/lib/compat/strlcpy.c
+      ${CMAKE_SOURCE_DIR}/lib/compat/strlcat.c
+  )
+endif()
+
+target_include_directories(ical_protocol_tests BEFORE PRIVATE
+    ${CMAKE_SOURCE_DIR}/tests/http_harness/   # first: replaces mgHttpClient.h
+    ${CMAKE_SOURCE_DIR}/tests/tcp_harness/    # replaces fnTcpClient.h, fnTcpServer.h, bus.h
+    ${CMAKE_SOURCE_DIR}/lib/network-protocol/
+    ${CMAKE_SOURCE_DIR}/lib/config/
+    ${CMAKE_SOURCE_DIR}/lib/device/
+    ${CMAKE_SOURCE_DIR}/lib/device/fujiDevice/
+    ${CMAKE_SOURCE_DIR}/lib/device/FujiDiskDrive/
+    ${CMAKE_SOURCE_DIR}/lib/utils/
+    ${CMAKE_SOURCE_DIR}/lib/sam/
+    ${CMAKE_SOURCE_DIR}/lib/compat/
+    ${CMAKE_SOURCE_DIR}/include/
+    ${CMAKE_SOURCE_DIR}/components_pc/        # doctest
+    ${CMAKE_SOURCE_DIR}/components_pc/libsmb2/include/   # asprintf.h on Windows
+    ${MBEDTLS_INCLUDE_DIR}
+)
+target_compile_definitions(ical_protocol_tests PRIVATE UNIT_TESTS)
+target_compile_options(ical_protocol_tests PRIVATE -U${FUJINET_BUILD_PLATFORM})
+target_link_libraries(ical_protocol_tests PRIVATE ${CRYPTO_LIBS})
+if(WIN32)
+  target_link_libraries(ical_protocol_tests PRIVATE ws2_32 bcrypt)
+endif()
+
+add_test(NAME ical_protocol_tests COMMAND ical_protocol_tests)
+
+# ------------------------------------------------------------------------------
 # The N: SMB protocol (lib/network-protocol/SMB.cpp) and FileSystemSMB
 # (lib/FileSystem/fnFsSMB.cpp) against bad URLs and an unreachable server.
 # ------------------------------------------------------------------------------
@@ -2333,6 +2634,87 @@ if(UNIX)
   target_link_libraries(tls_client_tests PRIVATE ${CRYPTO_LIBS})
   add_test(NAME tls_client_tests COMMAND tls_client_tests)
   set_tests_properties(tls_client_tests PROPERTIES TIMEOUT 25)
+endif()
+
+# ------------------------------------------------------------------------------
+# lib/tcpip/fnTcpClient.cpp against a loopback connection. POSIX sockets.
+# ------------------------------------------------------------------------------
+if(UNIX)
+  add_executable(tcp_client_tests
+      TcpClientTests.cpp
+      ${CMAKE_SOURCE_DIR}/lib/tcpip/fnTcpClient.cpp
+      ${CMAKE_SOURCE_DIR}/lib/tcpip/fnDNS.cpp
+      ${CMAKE_SOURCE_DIR}/lib/compat/compat_inet.c
+  )
+  target_include_directories(tcp_client_tests PRIVATE
+      ${CMAKE_SOURCE_DIR}/include/
+      ${CMAKE_SOURCE_DIR}/lib/tcpip/
+      ${CMAKE_SOURCE_DIR}/lib/compat/
+      ${CMAKE_SOURCE_DIR}/components_pc/   # doctest
+  )
+  target_compile_definitions(tcp_client_tests PRIVATE UNIT_TESTS)
+  add_test(NAME tcp_client_tests COMMAND tcp_client_tests)
+  set_tests_properties(tcp_client_tests PROPERTIES TIMEOUT 25)
+endif()
+
+# ------------------------------------------------------------------------------
+# lib/ftp/fnFTP.cpp against a small FTP server on loopback. POSIX sockets.
+# ------------------------------------------------------------------------------
+if(UNIX)
+  find_package(Threads REQUIRED)
+  add_executable(ftp_client_tests
+      FtpClientTests.cpp
+      ${CMAKE_SOURCE_DIR}/lib/ftp/fnFTP.cpp
+      ${CMAKE_SOURCE_DIR}/lib/tcpip/fnTcpClient.cpp
+      ${CMAKE_SOURCE_DIR}/lib/tcpip/fnTcpServer.cpp
+      ${CMAKE_SOURCE_DIR}/lib/tcpip/fnDNS.cpp
+      ${CMAKE_SOURCE_DIR}/lib/compat/compat_inet.c
+  )
+  target_include_directories(ftp_client_tests PRIVATE
+      ${CMAKE_SOURCE_DIR}/include/
+      ${CMAKE_SOURCE_DIR}/lib/ftp/
+      ${CMAKE_SOURCE_DIR}/lib/tcpip/
+      ${CMAKE_SOURCE_DIR}/lib/network-protocol/
+      ${CMAKE_SOURCE_DIR}/lib/hardware/
+      ${CMAKE_SOURCE_DIR}/lib/utils/
+      ${CMAKE_SOURCE_DIR}/lib/compat/
+      ${CMAKE_SOURCE_DIR}/components_pc/   # doctest
+      ${CMAKE_SOURCE_DIR}/tests/tcp_harness/   # last: only for bus.h
+      ${MBEDTLS_INCLUDE_DIR}
+  )
+  target_compile_definitions(ftp_client_tests PRIVATE UNIT_TESTS)
+  target_link_libraries(ftp_client_tests PRIVATE Threads::Threads)
+  add_test(NAME ftp_client_tests COMMAND ftp_client_tests)
+  set_tests_properties(ftp_client_tests PROPERTIES TIMEOUT 25)
+
+  add_executable(ftp_stream_tests
+      FtpStreamTests.cpp
+      ${CMAKE_SOURCE_DIR}/lib/FileSystem/fnFile.cpp
+      ${CMAKE_SOURCE_DIR}/lib/FileSystem/fnFileFTP.cpp
+      ${CMAKE_SOURCE_DIR}/lib/ftp/fnFTP.cpp
+      ${CMAKE_SOURCE_DIR}/lib/tcpip/fnTcpClient.cpp
+      ${CMAKE_SOURCE_DIR}/lib/tcpip/fnTcpServer.cpp
+      ${CMAKE_SOURCE_DIR}/lib/tcpip/fnDNS.cpp
+      ${CMAKE_SOURCE_DIR}/lib/compat/compat_inet.c
+  )
+  target_include_directories(ftp_stream_tests PRIVATE
+      ${CMAKE_SOURCE_DIR}/include/
+      ${CMAKE_SOURCE_DIR}/lib/FileSystem/
+      ${CMAKE_SOURCE_DIR}/lib/ftp/
+      ${CMAKE_SOURCE_DIR}/lib/tcpip/
+      ${CMAKE_SOURCE_DIR}/lib/network-protocol/
+      ${CMAKE_SOURCE_DIR}/lib/hardware/
+      ${CMAKE_SOURCE_DIR}/lib/utils/
+      ${CMAKE_SOURCE_DIR}/lib/compat/
+      ${CMAKE_SOURCE_DIR}/components_pc/   # doctest
+      ${CMAKE_SOURCE_DIR}/tests/tcp_harness/   # last: only for bus.h
+      ${MBEDTLS_INCLUDE_DIR}
+  )
+  # BUILD_ATARI: fnio.h then uses FileHandler, not stdio
+  target_compile_definitions(ftp_stream_tests PRIVATE UNIT_TESTS BUILD_ATARI)
+  target_link_libraries(ftp_stream_tests PRIVATE Threads::Threads)
+  add_test(NAME ftp_stream_tests COMMAND ftp_stream_tests)
+  set_tests_properties(ftp_stream_tests PROPERTIES TIMEOUT 25)
 endif()
 
 # ------------------------------------------------------------------------------

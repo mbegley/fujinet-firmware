@@ -56,9 +56,15 @@ public:
      * Open file on FTP server
      * @param path to file to open.
      * @param stor TRUE means STOR, otherwise RETR
+     * @param offset byte to start the transfer at
      * @return TRUE if error, FALSE if successful.
      */
-    fujiError_t open_file(string path, bool stor);
+    fujiError_t open_file(string path, bool stor, unsigned long offset = 0);
+
+    /**
+     * @brief can the server start a transfer in the middle of a file?
+     */
+    bool can_restart();
 
     /**
      * Open directory on FTP server, grab it, and return back.
@@ -98,6 +104,11 @@ public:
      * @brief close data and/or control sockets.
      */
     fujiError_t close();
+
+    /**
+     * @brief finish a download: close the data socket and wait for the server's closing reply.
+     */
+    void end_transfer();
 
     /**
      * @brief parsed out response code from controlResponse
@@ -368,6 +379,12 @@ private:
      * @param path path to retrieve.
      */
     void RETR(string path);
+
+    /**
+     * @brief Ask server to start the next transfer at offset
+     * @param offset byte to start at
+     */
+    void REST(unsigned long offset);
 
     /**
      * @brief change current directory to path.

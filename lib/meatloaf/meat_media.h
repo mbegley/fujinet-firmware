@@ -1,3 +1,19 @@
+// Meatloaf - A Commodore 64/128 multi-device emulator
+// https://github.com/idolpx/meatloaf
+// Copyright(C) 2020 James Johnston
+//
+// Meatloaf is free software : you can redistribute it and/or modify
+// it under the terms of the GNU General Public License as published by
+// the Free Software Foundation, either version 3 of the License, or
+// (at your option) any later version.
+//
+// Meatloaf is distributed in the hope that it will be useful,
+// but WITHOUT ANY WARRANTY; without even the implied warranty of
+// MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
+// GNU General Public License for more details.
+//
+// You should have received a copy of the GNU General Public License
+// along with Meatloaf. If not, see <http://www.gnu.org/licenses/>.
 
 #ifndef MEATLOAF_MEDIA
 #define MEATLOAF_MEDIA
@@ -53,6 +69,13 @@ public:
     bool open(std::ios_base::openmode mode) override;
     void close() override;
 
+    // A damaged file can end before its size says. An empty read isn't enough to
+    // tell, since a network stream has one when it reconnects.
+    bool eos() override
+    {
+        return MStream::eos() || (_last_read_empty && containerStream->eos());
+    }
+
     uint32_t read(uint8_t* buf, uint32_t size) override;
     // read = (size) => this.containerStream.read(size);
     virtual uint8_t read();
@@ -82,6 +105,7 @@ protected:
     std::shared_ptr<MStream> containerStream;
 
     bool _is_open = false;
+    bool _last_read_empty = false;
 
     MMediaStream* decodedStream;
 

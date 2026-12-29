@@ -36,6 +36,14 @@ error_is_true MediaType::write(uint16_t sectornum, bool verify)
 error_is_true MediaType::format(uint16_t *responsesize)
 {
     Debug_print("DISK FORMAT NOT IMPLEMENTED\r\n");
+
+    // sioDisk sends this list of bad sectors even on error; $FFFF ends it.
+    memset(_disk_sectorbuff, 0, sizeof(_disk_sectorbuff));
+    _disk_sectorbuff[0] = 0xFF;
+    _disk_sectorbuff[1] = 0xFF;
+
+    *responsesize = _disk_sector_size;
+
     RETURN_ERROR_AS_TRUE();
 }
 
@@ -54,7 +62,7 @@ void MediaType::derive_percom_block(uint16_t numSectors)
     _percomBlock.reserved2 = 0;
     _percomBlock.reserved3 = 0;
 
-    if (numSectors == 1040) // 5.25" 1050 density
+    if (numSectors == 1040 && _disk_sector_size == 128) // 5.25" 1050 density
     {
         _percomBlock.sectors_per_track = 26;
         _percomBlock.density = DENSITY_MFM;
@@ -67,16 +75,18 @@ void MediaType::derive_percom_block(uint16_t numSectors)
     {
         _percomBlock.density = DENSITY_MFM;
     }
-    else if (numSectors == 1440) // 5.25" DS/DD
+    else if (numSectors == 1440) // 5.25" DS/DD, or DS/SD at 128 bytes
     {
         _percomBlock.num_sides = SIDES_DS;
-        _percomBlock.density = DENSITY_MFM;
+        if (_disk_sector_size != 128)
+            _percomBlock.density = DENSITY_MFM;
     }
     else if (numSectors == 2880) // 5.25" DS/QD
     {
         _percomBlock.num_sides = SIDES_DS;
         _percomBlock.num_tracks = 80;
-        _percomBlock.density = DENSITY_MFM;
+        if (_disk_sector_size != 128)
+            _percomBlock.density = DENSITY_MFM;
     }
     else if (numSectors == 2002 && _disk_sector_size == 128) // SS/SD 8"
     {
@@ -102,18 +112,24 @@ void MediaType::derive_percom_block(uint16_t numSectors)
         _percomBlock.num_sides = SIDES_DS;
         _percomBlock.num_tracks = 80;
         _percomBlock.sectors_per_track = 36;
-        _percomBlock.density = 8; // I think this is right.
+        _percomBlock.density = DENSITY_MFM;
     }
     else
     {
-        // This is a custom size, one long track.
-        _percomBlock.num_tracks = 1;
-        _percomBlock.sectors_per_track = numSectors;
+        setOneLongTrack(numSectors);
     }
 
 #ifdef VERBOSE_DISK
     dump_percom_block();
 #endif
+}
+
+void MediaType::setOneLongTrack(uint16_t numSectors)
+{
+    _percomBlock.num_tracks = 1;
+    _percomBlock.sectors_per_track = numSectors;
+    _percomBlock.num_sides = SIDES_SS;
+    _percomBlock.density = DENSITY_FM;
 }
 
 // Dump PERCOM block

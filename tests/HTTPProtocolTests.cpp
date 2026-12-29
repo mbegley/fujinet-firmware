@@ -1,5 +1,6 @@
 #define DOCTEST_CONFIG_IMPLEMENT_WITH_MAIN
 #include <doctest/doctest.h>
+#include <initializer_list>
 
 #include "HTTP.h"
 #include "samlib.h"
@@ -40,6 +41,27 @@ struct Channel
         REQUIRE(http.set_channel_mode(HTTP_CHANMODE::SET_POST_DATA) == FUJI_ERROR::NONE);
         write(data);
         REQUIRE(http.set_channel_mode(HTTP_CHANMODE::BODY) == FUJI_ERROR::NONE);
+    }
+
+    void collect_headers(std::initializer_list<const char *> names)
+    {
+        REQUIRE(http.set_channel_mode(HTTP_CHANMODE::COLLECT_HEADERS) == FUJI_ERROR::NONE);
+        for (const char *name : names)
+            write(name);
+        REQUIRE(http.set_channel_mode(HTTP_CHANMODE::BODY) == FUJI_ERROR::NONE);
+        status();
+        REQUIRE(http.set_channel_mode(HTTP_CHANMODE::GET_HEADERS) == FUJI_ERROR::NONE);
+    }
+
+    std::string read_header()
+    {
+        NetworkProtocol &channel = http;
+        const size_t length = channel.available();
+        REQUIRE(length > 0);
+        REQUIRE(channel.read(length) == FUJI_ERROR::NONE);
+        std::string value = rx.substr(0, length);
+        rx.erase(0, value.size());
+        return value;
     }
 
     void status()
@@ -149,6 +171,76 @@ TEST_CASE("a header set with an empty value is sent empty")
     CHECK(fake_http.requests[0].headers["X-Empty"].empty());
 }
 
+TEST_CASE("a returned header value ends in the computer's native line ending")
+{
+    for (const char *eol : {"\x9b", "\r", "\r\n"})
+    {
+        Channel chan(HTTP_METHOD::GET_H);
+        chan.http.native_eol = eol;
+        fake_http.response_headers["Server"] = "nginx";
+        chan.collect_headers({"Server"});
+
+        CHECK(chan.read_header() == std::string("nginx") + eol);
+    }
+}
+
+TEST_CASE("LF translation preserves CRLF between consecutive header values")
+{
+    Channel chan(HTTP_METHOD::GET_H);
+    chan.http.native_eol = "\r\n";
+    chan.http.translation_mode = NETPROTO_TRANS::LF;
+    fake_http.response_headers = {{"A", "one"}, {"B", "two"}};
+    chan.collect_headers({"A", "B"});
+
+    CHECK(chan.read_header() == "one\r\n");
+    CHECK(chan.read_header() == "two\r\n");
+    CHECK(chan.http.translation_mode == NETPROTO_TRANS::LF);
+}
+
+TEST_CASE("a header read before any STATUS is translated too")
+{
+    Channel chan(HTTP_METHOD::GET_H);
+    chan.http.native_eol = "\r";
+    chan.http.translation_mode = NETPROTO_TRANS::LF;
+    fake_http.response_headers["X-Lines"] = "one\ntwo";
+    REQUIRE(chan.http.set_channel_mode(HTTP_CHANMODE::COLLECT_HEADERS) == FUJI_ERROR::NONE);
+    chan.write("X-Lines");
+    REQUIRE(chan.http.set_channel_mode(HTTP_CHANMODE::GET_HEADERS) == FUJI_ERROR::NONE);
+
+    NetworkProtocol &channel = chan.http;
+    REQUIRE(channel.read(8) == FUJI_ERROR::NONE);
+    CHECK(chan.rx == "one\rtwo\r");
+    CHECK(fake_http.requests.size() == 1);
+}
+
+TEST_CASE("a read after the last header reports end of file")
+{
+    Channel chan(HTTP_METHOD::GET_H);
+    fake_http.response_headers = {{"A", "one"}, {"B", "two"}};
+    chan.collect_headers({"A", "B"});
+    chan.read_header();
+    chan.read_header();
+
+    NetworkProtocol &channel = chan.http;
+    CHECK(channel.available() == 0);
+    CHECK(channel.read(8) != FUJI_ERROR::NONE);
+    CHECK(chan.http.error == NDEV_STATUS::END_OF_FILE);
+}
+
+TEST_CASE("a header name collected twice still reaches end of file")
+{
+    Channel chan(HTTP_METHOD::GET_H);
+    fake_http.response_headers["A"] = "one";
+    chan.collect_headers({"A", "A"});
+    chan.read_header();
+
+    NetworkProtocol &channel = chan.http;
+    CHECK(channel.available() == 0);
+    NetworkStatus st;
+    REQUIRE(chan.http.status(&st) == FUJI_ERROR::NONE);
+    CHECK(st.error == NDEV_STATUS::END_OF_FILE);
+}
+
 TEST_CASE("a POST goes out on the first STATUS and not again at the close")
 {
     Channel ch(HTTP_METHOD::POST);
@@ -161,4 +253,53 @@ TEST_CASE("a POST goes out on the first STATUS and not again at the close")
 
     ch.http.close();
     CHECK(fake_http.requests.size() == 1);
+}
+
+namespace
+{
+
+const std::string LISTING =
+    "<D:multistatus xmlns:D=\"DAV:\">"
+    "<D:response><D:displayname>games</D:displayname></D:response>"
+    "<D:response><D:displayname>Galaxions &amp; Munchman.atr</D:displayname>"
+    "<D:getcontentlength>92176</D:getcontentlength></D:response>"
+    "<D:response><D:displayname>plain.atr</D:displayname>"
+    "<D:getcontentlength>16</D:getcontentlength></D:response>"
+    "</D:multistatus>";
+
+// The first <response> is the directory itself, which the parser leaves out.
+void check_listing(const WebDAV &dav)
+{
+    REQUIRE(dav.entries.size() == 2);
+    CHECK(dav.entries[0].filename == "Galaxions & Munchman.atr");
+    CHECK(dav.entries[0].fileSize == "92176");
+    CHECK(dav.entries[1].filename == "plain.atr");
+    CHECK(dav.entries[1].fileSize == "16");
+}
+
+} // namespace
+
+TEST_CASE("a WebDAV listing keeps the whole name of an entry with an ampersand")
+{
+    WebDAV dav;
+    REQUIRE_FALSE(dav.begin_parser());
+    REQUIRE_FALSE(dav.parse(LISTING.c_str(), LISTING.size(), true));
+    dav.end_parser();
+    check_listing(dav);
+}
+
+TEST_CASE("a WebDAV listing is the same wherever the response is split")
+{
+    for (size_t split = 1; split < LISTING.size(); ++split)
+    {
+        CAPTURE(split);
+        const std::string head = LISTING.substr(0, split);
+        const std::string tail = LISTING.substr(split);
+        WebDAV dav;
+        REQUIRE_FALSE(dav.begin_parser());
+        REQUIRE_FALSE(dav.parse(head.c_str(), head.size(), false));
+        REQUIRE_FALSE(dav.parse(tail.c_str(), tail.size(), true));
+        dav.end_parser();
+        check_listing(dav);
+    }
 }

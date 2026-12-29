@@ -14,6 +14,7 @@
 #include "../../include/debug.h"
 #include "../config/fnConfig.h"
 #include "../encoding/hash.h"
+#include "../fntext/fn_sanitize.h"
 #include "status_error_codes.h"
 #include "utils.h"
 
@@ -113,9 +114,15 @@ bool NetworkProtocolS3::parse_url(PeoplesUrlParser *url)
         _authority.compare(_authority.size() - defport.size(), defport.size(), defport) == 0)
         _authority.erase(_authority.size() - defport.size());
 
-    // Credentials: URL userinfo overrides the [S3] config section.
+    // Credentials: the URL's userinfo, else NET_USERNAME/NET_PASSWORD, else the [S3]
+    // config section.
     _access_key = (login != nullptr && !login->empty()) ? *login : Config.get_s3_access_key();
     _secret_key = (password != nullptr && !password->empty()) ? *password : Config.get_s3_secret_key();
+    if (!url->user.empty())
+    {
+        _access_key = url->user;
+        _secret_key = url->password;
+    }
 
     // Bucket = first path segment.
     std::string p = file_path(url);
@@ -300,25 +307,6 @@ std::string NetworkProtocolS3::extract_tag(const std::string &xml, const std::st
     return xml.substr(s, e - s);
 }
 
-static std::string xml_unescape(const std::string &s)
-{
-    std::string out;
-    out.reserve(s.size());
-    for (size_t i = 0; i < s.size();)
-    {
-        if (s[i] == '&')
-        {
-            if (s.compare(i, 5, "&amp;") == 0)      { out += '&'; i += 5; continue; }
-            if (s.compare(i, 4, "&lt;") == 0)       { out += '<'; i += 4; continue; }
-            if (s.compare(i, 4, "&gt;") == 0)       { out += '>'; i += 4; continue; }
-            if (s.compare(i, 6, "&quot;") == 0)     { out += '"'; i += 6; continue; }
-            if (s.compare(i, 6, "&apos;") == 0)     { out += '\''; i += 6; continue; }
-        }
-        out += s[i++];
-    }
-    return out;
-}
-
 std::string NetworkProtocolS3::parse_list_xml(const std::string &xml, const std::string &prefix)
 {
     // CommonPrefixes -> subdirectories.
@@ -330,7 +318,7 @@ std::string NetworkProtocolS3::parse_list_xml(const std::string &xml, const std:
             break;
         std::string block = xml.substr(pos, end - pos);
         size_t p = 0;
-        std::string full = xml_unescape(extract_tag(block, "Prefix", p));
+        std::string full = fn_decode_entities(extract_tag(block, "Prefix", p));
         if (full.size() >= prefix.size() && full.compare(0, prefix.size(), prefix) == 0)
             full = full.substr(prefix.size());
         if (!full.empty() && full.back() == '/')
@@ -354,7 +342,7 @@ std::string NetworkProtocolS3::parse_list_xml(const std::string &xml, const std:
             break;
         std::string block = xml.substr(pos, end - pos);
         size_t pk = 0, psz = 0;
-        std::string k = xml_unescape(extract_tag(block, "Key", pk));
+        std::string k = fn_decode_entities(extract_tag(block, "Key", pk));
         std::string sz = extract_tag(block, "Size", psz);
         if (k.size() >= prefix.size() && k.compare(0, prefix.size(), prefix) == 0)
             k = k.substr(prefix.size());

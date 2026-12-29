@@ -1,3 +1,20 @@
+// Meatloaf - A Commodore 64/128 multi-device emulator
+// https://github.com/idolpx/meatloaf
+// Copyright(C) 2020 James Johnston
+//
+// Meatloaf is free software : you can redistribute it and/or modify
+// it under the terms of the GNU General Public License as published by
+// the Free Software Foundation, either version 3 of the License, or
+// (at your option) any later version.
+//
+// Meatloaf is distributed in the hope that it will be useful,
+// but WITHOUT ANY WARRANTY; without even the implied warranty of
+// MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
+// GNU General Public License for more details.
+//
+// You should have received a copy of the GNU General Public License
+// along with Meatloaf. If not, see <http://www.gnu.org/licenses/>.
+
 #ifndef TEST_NATIVE
 #ifndef MEATLOAF_DEVICE_FLASH
 #define MEATLOAF_DEVICE_FLASH
@@ -10,6 +27,7 @@
 #include <string.h>
 
 #include "../../include/debug.h"
+#include "../../include/global_types.h"
 
 /********************************************************
  * MFileSystem
@@ -41,6 +59,7 @@ public:
     
     FlashMFile(std::string path): MFile(path) {
         // parseUrl( path );
+        keepHash();
 
         // Find full filename for wildcard
         if (mstr::contains(name, "?") || mstr::contains(name, "*"))
@@ -90,6 +109,7 @@ private:
     std::string _pattern;
 
     bool pathValid(std::string path);
+    void keepHash();
 };
 
 
@@ -109,7 +129,7 @@ public:
     };
     ~FlashHandle();
     void obtain(std::string localPath, std::string mode);
-    void dispose();
+    success_is_true dispose();
 
 private:
     int flags = 0;

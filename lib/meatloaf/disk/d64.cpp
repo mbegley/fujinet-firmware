@@ -1,3 +1,19 @@
+// Meatloaf - A Commodore 64/128 multi-device emulator
+// https://github.com/idolpx/meatloaf
+// Copyright(C) 2020 James Johnston
+//
+// Meatloaf is free software : you can redistribute it and/or modify
+// it under the terms of the GNU General Public License as published by
+// the Free Software Foundation, either version 3 of the License, or
+// (at your option) any later version.
+//
+// Meatloaf is distributed in the hope that it will be useful,
+// but WITHOUT ANY WARRANTY; without even the implied warranty of
+// MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
+// GNU General Public License for more details.
+//
+// You should have received a copy of the GNU General Public License
+// along with Meatloaf. If not, see <http://www.gnu.org/licenses/>.
 
 #include "d64.h"
 
@@ -18,7 +34,7 @@ bool D64MStream::seekBlock(uint64_t index, uint8_t offset)
     do
     {
         track++;
-        uint8_t count = getSectorCount(track);
+        uint16_t count = getSectorCount(track); // 256 on a DNP
         if (sectorOffset + count < index)
             sectorOffset += count;
         else
@@ -55,7 +71,7 @@ bool D64MStream::seekSector(uint8_t track, uint8_t sector, uint8_t offset)
 
     // Is this a valid sector?
     c = getSectorCount(track);
-    if (sector > c)
+    if (sector >= c)
     {
         Debug_printv("Invalid Sector: sector[%d] sectorsPerTrack[%d]", sector, c);
         return false;
@@ -290,6 +306,10 @@ bool D64MStream::seekEntry( uint16_t index )
             next_track = entry.next_track;
             next_sector = entry.next_sector;
 
+            // The directory ends before the requested entry
+            if (next_track == 0 && sectorOffset > 0)
+                return false;
+
             //Debug_printv("sectorOffset[%d] -> track[%d] sector[%d]", sectorOffset, track, sector);
 
         } while (sectorOffset-- > 0);
@@ -331,10 +351,19 @@ bool D64MStream::readEntry( uint16_t index ) {
     return seekEntry(index);
 }
 bool D64MStream::writeEntry( uint16_t index) {
-    if ( seekEntry(index - 1) ) {
-        return writeContainer((uint8_t*)&entry, sizeof(entry));
-    }
-    return false;
+    // seekEntry() reads the slot into entry, so keep the new one. The first two
+    // bytes of a sector link to the next one: those stay as they are on the disk.
+    Entry updated = entry;
+    resetEntryCounter();
+    if ( !seekEntry(index) )
+        return false;
+    updated.next_track = entry.next_track;
+    updated.next_sector = entry.next_sector;
+    entry = updated;
+
+    if ( !seekSector(track, sector, ((index - 1) % 8) * sizeof(entry)) )
+        return false;
+    return writeContainer((uint8_t*)&entry, sizeof(entry)) == sizeof(entry);
 }
 
 uint16_t D64MStream::blocksFree()
@@ -352,10 +381,10 @@ uint16_t D64MStream::blocksFree()
                 partitions[partition].block_allocation_map[x].offset))
             return 0;
 
-        for (uint8_t i = partitions[partition].block_allocation_map[x].start_track; i <= partitions[partition].block_allocation_map[x].end_track; i++)
+        for (uint16_t i = partitions[partition].block_allocation_map[x].start_track; i <= partitions[partition].block_allocation_map[x].end_track; i++)
         {
             readContainer((uint8_t *)&bam, sizeof(bam));
-            if (sizeof(bam) > 3)
+            if (sizeof(bam) != (getSectorCount(i) + 7u) / 8) // more than a bit for each sector, so a count first
             {
                 if (i != partitions[partition].directory_track)
                 {
@@ -365,13 +394,12 @@ uint16_t D64MStream::blocksFree()
             }
             else
             {
-                // D71 tracks 36 - 70 you have to count the 1 bits (0 is allocated)
-                uint8_t bit_count = 0;
-                bit_count += std::bitset<8>(bam[0]).count();
-                bit_count += std::bitset<8>(bam[1]).count();
-                bit_count += std::bitset<8>(bam[2]).count();
+                // D71 tracks 36 - 70 and DNP you have to count the 1 bits (0 is allocated)
+                uint16_t bit_count = 0;
+                for (uint8_t bits : bam)
+                    bit_count += std::bitset<8>(bits).count();
 
-                // Debug_printv("x[%d] track[%d] count[%d] size[%d] bam0[%d] bam1[%d] bam2[%d] (counting 1 bits)", x, i, bit_count, sizeof(bam), bam[0], bam[1], bam[2]);
+                // Debug_printv("x[%d] track[%d] count[%d] size[%d] (counting 1 bits)", x, i, bit_count, sizeof(bam));
                 free_count += bit_count;
             }
         }

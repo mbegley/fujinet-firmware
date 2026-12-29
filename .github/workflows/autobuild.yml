@@ -6,6 +6,10 @@ on:
     branches:
       - "**"
       - "!release"
+      # The bot opens a PR from each of these, and that runs the same checks
+      - "!config-autorun"
+      - "!fujiversal-pin"
+      - "!dbc-clients-autorun"
     tags:
       - "!**"
   pull_request:
@@ -48,6 +52,7 @@ jobs:
           - LYNX-S3
           - MAC
           - RS232
+          - H89
           - FUJIVERSAL-INTV
           - FUJIVERSAL-INTV-PIRTO-II-DUO
           - FUJIVERSAL-DRIVEWIRE
@@ -58,6 +63,7 @@ jobs:
           - FUJIVERSAL-ASTROCADE
           - FUJIVERSAL-TRS80M1
           - FUJIVERSAL-ZXSPECTRUM
+          - FUJIVERSAL-S100
           - FUJIVERSAL-ISA
         # Fujiversal boards also build a companion RP2040/RP2350 cartridge
         # firmware, which needs an ARM toolchain the other boards do not.
@@ -81,6 +87,8 @@ jobs:
           - target-platform: FUJIVERSAL-TRS80M1
             pico: true
           - target-platform: FUJIVERSAL-ZXSPECTRUM
+            pico: true
+          - target-platform: FUJIVERSAL-S100
             pico: true
           - target-platform: FUJIVERSAL-ISA
             pico: true
