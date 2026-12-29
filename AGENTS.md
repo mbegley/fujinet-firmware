@@ -37,7 +37,7 @@ most damage when missed.
 
 ## Experimental Fuji services (personal fork)
 
-This section applies to the fuji-development branch of the personal firmware fork. Preserve the upstream development standards above. Fuji is a separate native-compiled language project; this fork experiments with optional peripheral services. The companion sibling checkout `../fuji` contains the design specification, development context and development log. If available, read its AGENTS.md and relevant docs before new Fuji service work; do not copy private project documents or secrets into this public fork.
+This section applies to the fuji-development branch of the personal firmware fork. Preserve the upstream development standards above. Fuji is a separate native-compiled language project; this fork experiments with optional peripheral services. The companion sibling checkout `../fujinet-qhandler` contains the design specification, development context and development log. If available, read its AGENTS.md and relevant docs before new Fuji service work; do not copy private project documents or secrets into this public fork.
 
 - Keep additions portable between FujiNet-PC and ESP-IDF builds; favor isolated service libraries, existing filesystem/device/bus abstractions and upstream conventions. Keep vendored dependencies pinned and modifications limited. Don't edit generated configuration.
 - Current proof of concept: embedded SQLite on the PC target, a thin database wrapper and startup smoke test. Treat it as experimental. Review and make the test opt-in/configurable, add focused tests, and verify normal Atari operation before extending it. ESP32 SQLite operation and memory footprint remain unverified.
