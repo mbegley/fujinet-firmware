@@ -1,6 +1,7 @@
 #pragma once
 
 #include "global_types.h"
+#include <cstdint>
 #include <filesystem>
 #include <functional>
 #include <string>
@@ -18,7 +19,8 @@ public:
     enum class Change { Complete, Rejected, Limit, Uncertain };
     Change create(std::string_view name) const;
     Change remove(std::string_view name) const;
-    success_is_true list(std::vector<std::string> &names) const;
+    static constexpr size_t scanLimit = 128;
+    success_is_true list(std::vector<std::string> &names, size_t limit = SIZE_MAX) const;
 
     bool privateRoot() const;
     void protect(std::string path)
@@ -31,6 +33,7 @@ public:
 
 private:
     std::vector<std::filesystem::path> _aliases;
+    std::filesystem::path probe(std::string_view name, bool metadataOnly) const;
     bool eligible(std::string_view name, bool creating) const;
     std::filesystem::path path(std::string_view name) const;
     std::filesystem::path _root;

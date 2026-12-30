@@ -1,5 +1,6 @@
 extends: base
 components:
+  sql_databases: experimental
   hsio_settings: true
   apetime: true
   net_stream: true

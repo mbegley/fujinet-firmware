@@ -1,4 +1,7 @@
 #include "httpServiceApi.h"
+#ifdef FN_ENABLE_DATABASE
+#include "DatabaseService.h"
+#endif
 
 #include "compat_string.h"
 
@@ -41,6 +44,7 @@ struct request
     fnHttpApi::method m = fnHttpApi::method::GET;
     const char *body = nullptr;
     size_t body_len = 0;
+    bool has_query = false;
 };
 
 using handler_fn = fnHttpApi::response (*)(const request &);
@@ -72,6 +76,11 @@ fnHttpApi::response from_cjson(cJSON *root, int status = 200)
     char *json = cJSON_PrintUnformatted(root);
     fnHttpApi::response r;
     r.status = status;
+    if (!json)
+    {
+        cJSON_Delete(root);
+        return json_error("out of memory", 500);
+    }
     r.body = json;
     cJSON_free(json);
     cJSON_Delete(root);
@@ -563,8 +572,78 @@ fnHttpApi::response h_wifi_status(const request &)
     return from_cjson(root);
 }
 
+fnHttpApi::response h_sql(const request &r)
+{
+    if (r.body_len || r.has_query)
+        return json_error("unexpected request data", 400);
+#ifndef FN_ENABLE_DATABASE
+    return {"{\"compiled\":false,\"state\":\"disabled\"}"};
+#else
+    using State = DatabaseMonitor::State;
+    using Catalog = DatabaseMonitor::Catalog;
+    const auto info = DatabaseMonitor::current();
+    if (info.state == State::Busy)
+        return {"{\"compiled\":true,\"state\":\"busy\"}", 202};
+    if (info.state == State::Stopped)
+        return {"{\"compiled\":true,\"state\":\"stopped\"}", 503};
+    if (info.state == State::Unconfigured)
+        return {"{\"compiled\":true,\"state\":\"unconfigured\"}"};
+
+    auto *root = cJSON_CreateObject();
+    if (!root)
+        return json_error("out of memory", 500);
+    cJSON_AddBoolToObject(root, "compiled", true);
+    cJSON_AddStringToObject(root, "state", "running");
+    cJSON_AddBoolToObject(root, "query", info.query);
+    cJSON_AddBoolToObject(root, "invalidLimits", info.invalidLimits);
+    cJSON_AddBoolToObject(root, "console", info.console);
+    cJSON_AddBoolToObject(root, "consoleWrites", info.consoleWrites);
+    cJSON_AddBoolToObject(root, "consoleCatalog", info.consoleCatalog);
+    cJSON_AddBoolToObject(root, "managed", info.managed);
+    cJSON_AddBoolToObject(root, "managedWrites", info.managedWrites);
+    cJSON_AddBoolToObject(root, "catalogAdmin", info.administer);
+    if (info.query)
+    {
+        cJSON_AddNumberToObject(root, "maxRows", info.rows);
+        cJSON_AddNumberToObject(root, "maxColumns", info.columns);
+        cJSON_AddNumberToObject(root, "idleMinutes", info.idleMinutes);
+        cJSON_AddNumberToObject(root, "uploadMinutes", info.uploadMinutes);
+        cJSON_AddNumberToObject(root, "snapshotBytes", QueryLimits::candidateBytes);
+        cJSON_AddNumberToObject(root, "poolBytes", QueryLimits::poolBytes);
+    }
+    const char *catalog = "disabled";
+    switch (info.catalog)
+    {
+    case Catalog::Disabled: break;
+    case Catalog::Missing: catalog = "missing"; break;
+    case Catalog::Invalid: catalog = "invalid"; break;
+    case Catalog::Limit: catalog = "incomplete"; break;
+    case Catalog::Ready: catalog = "ready"; break;
+    }
+    cJSON_AddStringToObject(root, "catalog", catalog);
+    auto *entries = cJSON_AddArrayToObject(root, "databases");
+    auto add = [entries](const char *name, const char *kind, const char *access) {
+        auto *item = cJSON_CreateObject();
+        cJSON_AddStringToObject(item, "name", name);
+        cJSON_AddStringToObject(item, "kind", kind);
+        cJSON_AddStringToObject(item, "access", access);
+        cJSON_AddItemToArray(entries, item);
+    };
+    if (info.demo)
+        add("demo", "legacy", "fixed-read");
+    if (info.books)
+        add("books", "alias", !info.booksAvailable ? "unavailable" : info.booksWrites ? "confirmed-write" : "read-only");
+    if (info.archive)
+        add("archive", "alias", info.archiveAvailable ? "read-only" : "unavailable");
+    for (const auto &name : info.names)
+        add(name.c_str(), "managed", !info.managed ? "console-only" : info.managedWrites ? "confirmed-write" : "read-only");
+    return from_cjson(root);
+#endif
+}
+
 // Route table. Order only matters for readability; matching is by pattern.
 const route routes[] = {
+    {FN_API_ROOT "/sql",            M_GET,            h_sql},
     {FN_API_ROOT "/status",         M_GET,            h_status},
     {FN_API_ROOT "/drives",         M_GET,            h_drives},
     {FN_API_ROOT "/drives/*",       M_GET,            h_drive_slot},
@@ -627,7 +706,7 @@ bool match_pattern(const char *pattern, const std::string &path, std::string &ca
 
 } // namespace
 
-fnHttpApi::response fnHttpApi::handle(const std::string &uri, method m, const char *body, size_t body_len)
+fnHttpApi::response fnHttpApi::handle(const std::string &uri, method m, const char *body, size_t body_len, bool has_query)
 {
     // A server may leave a query string on; strip it.
     std::string path = uri.substr(0, uri.find('?'));
@@ -654,6 +733,7 @@ fnHttpApi::response fnHttpApi::handle(const std::string &uri, method m, const ch
         r.m = m;
         r.body = body;
         r.body_len = body_len;
+        r.has_query = has_query || uri.find('?') != string::npos;
 
         if (!capture.empty() && capture.size() <= 3)
         {

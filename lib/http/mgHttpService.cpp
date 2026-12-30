@@ -1603,9 +1603,12 @@ int fnHttpService::api_handler(struct mg_connection *c, struct mg_http_message *
         body_len = hm->body.len;
     }
 
-    fnHttpApi::response r = fnHttpApi::handle(string(hm->uri.buf, hm->uri.len), m, body, body_len);
+    const string uri(hm->uri.buf, hm->uri.len);
+    const bool sql = fnHttpApi::is_sql(uri);
+    fnHttpApi::response r = fnHttpApi::handle(uri, m, body, sql ? hm->body.len : body_len, hm->query.len != 0);
     mg_http_reply(c, r.status,
-                  "Content-Type: application/json\r\nAccess-Control-Allow-Origin: *\r\n",
+                  sql ? "Content-Type: application/json\r\nCache-Control: no-store\r\n" :
+                        "Content-Type: application/json\r\nAccess-Control-Allow-Origin: *\r\n",
                   "%s", r.body.c_str());
     return r.status < 400 ? 0 : -1;
 }

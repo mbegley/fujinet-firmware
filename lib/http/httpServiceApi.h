@@ -32,6 +32,13 @@ namespace fnHttpApi
         OTHER
     };
 
+    inline bool is_sql(const std::string &uri)
+    {
+        constexpr char prefix[] = FN_API_ROOT "/sql";
+        return uri.compare(0, sizeof(prefix) - 1, prefix) == 0 &&
+               (uri.size() == sizeof(prefix) - 1 || uri[sizeof(prefix) - 1] == '/' || uri[sizeof(prefix) - 1] == '?');
+    }
+
     struct response
     {
         std::string body; // JSON; always populated, errors included
@@ -41,11 +48,12 @@ namespace fnHttpApi
     /* Route and run one API request.
 
        uri is the request path; a query string, if the server left one on, is
-       ignored. body may be null for requests that carry none - endpoints that
+       ignored except on SQL requests. body may be null for requests that carry none - endpoints that
        need one answer 400 in that case. Always returns something to send: 404
        for an unknown path, 405 when the path is known but the method is not.
     */
-    response handle(const std::string &uri, method m, const char *body, size_t body_len);
+    response handle(const std::string &uri, method m, const char *body, size_t body_len,
+                    bool has_query = false);
 }
 
 #endif // HTTPSERVICEAPI_H

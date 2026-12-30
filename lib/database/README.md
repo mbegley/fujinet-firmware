@@ -146,3 +146,22 @@ A new SELECT resets projection and retains the channel's read-only configuration
 `FUJINET_QUERY_IDLE_MINUTES` and `FUJINET_QUERY_UPLOAD_MINUTES` accept positive
 decimal minutes up to 65535. Defaults are 60 and 5. An incomplete server upload
 or active transaction uses the shorter interval. These settings leave legacy clients unchanged.
+
+### Web status
+
+The Atari PC WebUI can request a read-only summary of the existing service.
+Registration publishes a weak reference to a monitor. The SIO device retains
+ownership of the service. Shutdown clears the snapshot and marks the monitor
+stopped, including for readers that still hold it.
+
+The HTTP thread tries the monitor lock once. Requests share one pending refresh
+and reuse results for up to one second. The worker handles protocol work and
+expiry first and releases the service lock during catalog inspection. A status
+request does not open a Q channel or refresh a lease.
+
+The listing includes configured aliases and up to 16 eligible managed names.
+The web probe checks a private root with at most 128 directory entries and
+omits WAL-format databases to avoid creating shared-memory files. An incomplete
+scan returns no managed names. Permissions describe policy for new local opens.
+A listed alias does not guarantee a successful SQLite open or a grant to an
+existing session. The summary excludes paths, rows and live transaction state.

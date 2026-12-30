@@ -2823,3 +2823,39 @@ TEST_CASE("Q profile discovery and invalid START leave the control lane alone")
         CHECK_FALSE(protocol.pending());
     }
 }
+
+TEST_CASE("SQL monitor coalesces reads and outlives service shutdown safely")
+{
+    using State = DatabaseMonitor::State;
+    CHECK(DatabaseMonitor::current().state == State::Unconfigured);
+    std::shared_ptr<DatabaseMonitor> retained;
+    {
+        DatabaseService service("fixture");
+        service.registerMonitor();
+        retained = service.monitor().lock();
+        REQUIRE(retained);
+        REQUIRE(DatabaseMonitor::current().state == State::Busy);
+        auto end = std::chrono::steady_clock::now() + std::chrono::seconds(2);
+        auto view = retained->request();
+        while (view.state == State::Busy && std::chrono::steady_clock::now() < end)
+        {
+            std::this_thread::sleep_for(std::chrono::milliseconds(2));
+            view = retained->request();
+        }
+        REQUIRE(view.state == State::Running);
+        CHECK(view.demo);
+        CHECK_FALSE(view.query);
+        CHECK(view.names.empty());
+        CHECK(service.status().state == DatabaseService::State::Closed);
+    }
+    CHECK(retained->request().state == State::Stopped);
+    CHECK(DatabaseMonitor::current().state == State::Stopped);
+    retained.reset();
+    CHECK(DatabaseMonitor::current().state == State::Unconfigured);
+
+    DatabaseService stopping(nullptr);
+    stopping.registerMonitor();
+    CHECK(DatabaseMonitor::current().state == State::Busy);
+    stopping.shutdown();
+    CHECK(DatabaseMonitor::current().state == State::Stopped);
+}

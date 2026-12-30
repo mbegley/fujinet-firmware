@@ -837,3 +837,13 @@ select:focus+.focus {
 #txt_hostname {
     text-align: right;
 }
+
+{% if tweaks.fujinet_pc and components.sql_databases %}
+#sql-databases .sql-content { padding: 0 1rem 1rem; }
+#sql-databases dl { display: grid; grid-template-columns: 42% 1fr; gap: .5rem; }
+#sql-databases dd { margin: 0; }
+#sql-databases table { width: 100%; border-collapse: collapse; }
+#sql-databases th, #sql-databases td { text-align: left; padding: .4rem; border-bottom: 1px solid; overflow-wrap: anywhere; }
+#sql-databases caption { font-weight: bold; text-align: left; }
+#sql-warning { border-left: .3rem solid currentColor; padding-left: .6rem; }
+{% endif %}

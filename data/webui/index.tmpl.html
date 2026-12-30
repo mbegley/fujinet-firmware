@@ -1823,6 +1823,27 @@
 					})();
 				</script>
 			</div>
+			{% if tweaks.fujinet_pc and components.sql_databases %}
+			<section class="module" id="sql-databases" data-experimental aria-labelledby="sql-title">
+				<header class="module-header" id="sql-title">SQL Databases</header>
+				<div class="sql-content">
+					<p id="sql-warning" hidden><strong>Open access.</strong> Anyone who can reach this device can view database settings and names. Set a Device Password in the experimental settings.</p>
+					<p role="status">Enable experimental features to view status.</p>
+					<dl></dl>
+					<table hidden>
+						<caption>Configured local access</caption>
+						<thead><tr><th scope="col">Database</th><th scope="col">Source</th><th scope="col">Application policy</th></tr></thead>
+						<tbody></tbody>
+					</table>
+					<p>Read-only view. Grants apply to eligible files and new opens. Remote SQL and browser editing are not implemented.</p>
+					<button type="button">Refresh status</button>
+				</div>
+				<script>
+					document.getElementById('sql-warning').hidden = '<%FN_PASSWORD_SET%>' === '1';
+				</script>
+				<script defer src="{{ paths.js_path }}/sql.js"></script>
+			</section>
+			{% endif %}
 			{% if components.boot_settings %}
 			<div class="module" {% if components.boot_settings == "experimental" %}data-experimental{% endif %}>
 				<form action="/config" method="post">
@@ -2117,6 +2138,8 @@
 							</p>
 						</div>
 
+						<p id="password-status" role="status"></p>
+						<p id="password-remove-hint">Enter the current password to disable it.</p>
 						<div class="settings-footer" id="password-remove-row">
 							<div class="save-button">
 								<button type="button" id="password-remove">Disable Password</button>
@@ -2175,6 +2198,8 @@
 								}
 								// Nothing is protected any more
 								isSet = false;
+								var sqlWarning = document.getElementById("sql-warning");
+								if (sqlWarning) sqlWarning.hidden = false;
 								form.reset();
 								render();
 								if (logoutControl) {

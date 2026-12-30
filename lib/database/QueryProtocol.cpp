@@ -355,41 +355,10 @@ QueryProtocol::Error QueryProtocol::open(Channel &channel, std::string_view name
         return Error::None;
     }
 
-    // A console-managed file can be dropped independently. Never open it as an alias.
-    if (!_root.empty())
-    {
-        std::error_code error;
-        auto target = std::filesystem::canonical(*path, error);
-        if (error)
-            return Error::Missing;
-        auto root = std::filesystem::weakly_canonical(_root, error);
-        if (error)
-            return Error::Missing;
-        if (target.parent_path() == root && normalize(target.filename().string()).starts_with("fuji-"))
-            return Error::Missing;
-        auto collision = "fuji-" + canonical + ".db";
-        if (std::filesystem::exists(root, error))
-        {
-            std::filesystem::directory_iterator entry(root, error);
-            for (; !error && entry != std::filesystem::directory_iterator(); entry.increment(error))
-                if (normalize(entry->path().filename().string()) == collision)
-                    return Error::Missing;
-        }
-        if (error)
-            return Error::Missing;
-    }
-    auto access = ReadQuery::Access::ReadOnly;
-    if (_access == ReadQuery::Access::Disposable && canonical == "books" &&
-        channel.confirmedClient && !(channel.config & 2))
-    {
-        std::filesystem::path file(*path);
-        std::error_code error;
-        if (file.is_absolute() && file.filename() == "books-demo.db" &&
-            std::filesystem::canonical(file, error) == file && !error &&
-            std::filesystem::is_regular_file(file, error) && !error &&
-            std::filesystem::hard_link_count(file, error) == 1 && !error)
-            access = ReadQuery::Access::Disposable;
-    }
+    auto policy = aliasAccess(canonical, *path, channel.confirmedClient && !(channel.config & 2), SIZE_MAX);
+    if (!policy)
+        return Error::Missing;
+    auto access = *policy;
     if (access == ReadQuery::Access::ReadOnly)
         channel.config |= 2;
     if (channel.query.open(*path, access) != SQLITE_OK)
@@ -1458,4 +1427,69 @@ QueryProtocol::Error QueryProtocol::editCommand(Channel &channel, std::string_vi
     if (state == State::Storage)
         return Error::Spool;
     return state == State::Limit ? Error::Limit : Error::InvalidValue;
+}
+
+std::optional<ReadQuery::Access> QueryProtocol::aliasAccess(const std::string &canonical,
+    const std::string &fileName, bool confirmed, size_t scanLimit) const
+{
+    // A console-managed file can be dropped independently. Never open it as an alias.
+    if (!_root.empty())
+    {
+        std::error_code error;
+        auto target = std::filesystem::canonical(fileName, error);
+        if (error)
+            return std::nullopt;
+        auto root = std::filesystem::weakly_canonical(_root, error);
+        if (error)
+            return std::nullopt;
+        if (target.parent_path() == root && normalize(target.filename().string()).starts_with("fuji-"))
+            return std::nullopt;
+        auto collision = "fuji-" + canonical + ".db";
+        if (std::filesystem::exists(root, error))
+        {
+            std::filesystem::directory_iterator entry(root, error);
+            size_t scanned = 0;
+            for (; !error && entry != std::filesystem::directory_iterator(); entry.increment(error))
+                if (++scanned > scanLimit || normalize(entry->path().filename().string()) == collision)
+                    return std::nullopt;
+        }
+        if (error)
+            return std::nullopt;
+    }
+    auto access = ReadQuery::Access::ReadOnly;
+    if (_access == ReadQuery::Access::Disposable && canonical == "books" &&
+        confirmed)
+    {
+        std::filesystem::path file(fileName);
+        std::error_code error;
+        if (file.is_absolute() && file.filename() == "books-demo.db" &&
+            std::filesystem::canonical(file, error) == file && !error &&
+            std::filesystem::is_regular_file(file, error) && !error &&
+            std::filesystem::hard_link_count(file, error) == 1 && !error)
+            access = ReadQuery::Access::Disposable;
+    }
+    return access;
+}
+
+void QueryProtocol::describe(DatabaseMonitor::Snapshot &out) const
+{
+    out.query = true;
+    out.rows = _limits.rows;
+    out.columns = _limits.columns;
+    out.idleMinutes = _cleanMinutes;
+    out.uploadMinutes = _uploadMinutes;
+    out.managed = _permissions.managed;
+    out.managedWrites = _permissions.writable;
+    out.administer = _permissions.administer;
+    out.books = !_path.empty();
+    out.archive = !_archive.empty();
+    std::error_code error;
+    if (out.books && std::filesystem::is_regular_file(_path, error))
+    {
+        auto policy = aliasAccess("books", _path, true, DatabaseCatalog::scanLimit);
+        out.booksAvailable = policy.has_value();
+        out.booksWrites = policy == ReadQuery::Access::Disposable;
+    }
+    if (out.archive && std::filesystem::path(_archive).is_absolute() && std::filesystem::is_regular_file(_archive, error))
+        out.archiveAvailable = aliasAccess("archive", _archive, false, DatabaseCatalog::scanLimit).has_value();
 }

@@ -43,6 +43,7 @@ public:
     bool pending() const { return _status.state == State::Busy; }
     Clock::time_point expiry() const { return _expires; }
     void process();
+    bool writable() const { return _access == Access::Disposable; }
     DatabaseCatalog &catalog() { return _catalog; }
     bool owns(std::string_view name) const;
     void deliver();

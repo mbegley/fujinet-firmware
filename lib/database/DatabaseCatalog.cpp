@@ -104,6 +104,11 @@ bool DatabaseCatalog::eligible(std::string_view name, bool creating) const
 
 fs::path DatabaseCatalog::lookup(std::string_view name) const
 {
+    return probe(name, false);
+}
+
+fs::path DatabaseCatalog::probe(std::string_view name, bool metadataOnly) const
+{
     if (!eligible(name, false))
         return {};
     auto file = path(name);
@@ -115,6 +120,18 @@ fs::path DatabaseCatalog::lookup(std::string_view name) const
     // Use SQLite's VFS so closing a probe cannot release another connection's POSIX locks.
     sqlite3 *db = nullptr;
     int rc = sqlite3_open_v2(file.string().c_str(), &db, SQLITE_OPEN_READONLY | SQLITE_OPEN_NOFOLLOW, nullptr);
+    // A read-only WAL connection may create shared memory. Inspect the header
+    // through the SQLite handle before allowing a management probe to read.
+    if (metadataOnly && rc == SQLITE_OK)
+    {
+        sqlite3_file *handle = nullptr;
+        unsigned char format[2]{};
+        rc = sqlite3_file_control(db, "main", SQLITE_FCNTL_FILE_POINTER, &handle);
+        if (rc == SQLITE_OK)
+            rc = handle->pMethods->xRead(handle, format, sizeof(format), 18);
+        if (rc == SQLITE_OK && (format[0] != 1 || format[1] != 1))
+            rc = SQLITE_CANTOPEN;
+    }
     sqlite3_stmt *stmt = nullptr;
     if (rc == SQLITE_OK)
         rc = sqlite3_prepare_v2(db, "PRAGMA application_id", -1, &stmt, nullptr);
@@ -127,12 +144,22 @@ fs::path DatabaseCatalog::lookup(std::string_view name) const
     return rc == SQLITE_OK ? file : fs::path{};
 }
 
-success_is_true DatabaseCatalog::list(std::vector<std::string> &names) const
+success_is_true DatabaseCatalog::list(std::vector<std::string> &names, size_t limit) const
 {
     const auto initial = names.size();
     if (!privateRoot())
         RETURN_ERROR_AS_FALSE();
     std::error_code ec;
+    if (limit != SIZE_MAX)
+    {
+        size_t scanned = 0;
+        fs::directory_iterator check(_root, ec);
+        for (; !ec && check != fs::directory_iterator(); check.increment(ec))
+            if (++scanned > limit)
+                RETURN_ERROR_AS_FALSE();
+        if (ec)
+            RETURN_ERROR_AS_FALSE();
+    }
     fs::directory_iterator it(_root, ec);
     for (; !ec && it != fs::directory_iterator(); it.increment(ec))
     {
@@ -140,7 +167,7 @@ success_is_true DatabaseCatalog::list(std::vector<std::string> &names) const
         if (filename.starts_with("fuji-") && filename.ends_with(".db") && filename.size() > 8)
         {
             auto name = filename.substr(5, filename.size()-8);
-            if (!lookup(name).empty())
+            if (!probe(name, limit != SIZE_MAX).empty())
                 names.push_back(name);
             if (names.size()-initial > 16)
                 RETURN_ERROR_AS_FALSE();

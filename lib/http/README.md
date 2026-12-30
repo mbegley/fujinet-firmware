@@ -21,3 +21,27 @@ compile to nothing. PC: `fujinet_pc.cmake` lists everything except `httpService.
 ## Notes
 The two servers have different handler signatures. Logic both need lives in `httpServiceApi`,
 `httpServiceBrowse`, `fnSession`, `appKeyManager` and `fileManager` so the two cannot drift.
+
+### SQL Databases
+
+On Atari PC, enable experimental features on the home page to see SQL Databases.
+The toggle only changes visibility. Use the executable and generated
+`data/www` from the same `dist` directory. The default build has SQL disabled.
+
+`GET /api/v1/sql` takes no query parameters or body. It follows the device
+password policy, including open access if no password is set. Use a trusted
+private network. Anyone with access can see logical names and configuration,
+and plain HTTP does not protect credentials in transit. SQL responses use
+`Cache-Control: no-store` and omit the wildcard origin header.
+
+The JSON fields `compiled` and `state` distinguish disabled, unconfigured
+and running (200), busy (202, retry later) and stopped (503). A running
+service supplies local policy, effective limits if Q is enabled, catalog
+status and a list of logical names, sources and access modes. See the
+[database service](../database/README.md) for listing limits. There is no
+browser SQL or modification endpoint.
+
+Run `python3 tests/sql_status.py /path/to/on/dist /path/to/off/dist`
+with fresh Atari PC builds. Add `--browser` for the optional Node Playwright
+Chromium checks. The tests use temporary configs, loopback and disposable
+passwords. Use only the Python launcher to run the browser checks.

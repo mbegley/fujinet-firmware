@@ -1,6 +1,7 @@
 #pragma once
 
 #include "fnDatabase.h"
+#include "DatabaseMonitor.h"
 #include "QueryProtocol.h"
 #include "ConsoleSession.h"
 #include "global_types.h"
@@ -51,6 +52,8 @@ public:
     Status status();
     void close();
     void shutdown();
+    void registerMonitor();
+    std::weak_ptr<DatabaseMonitor> monitor() const { return _monitor; }
 
 private:
     using Clock = std::chrono::steady_clock;
@@ -78,8 +81,11 @@ private:
 
     const std::string _path;
     const Clock::duration _idle;
-    std::mutex _mutex;
-    std::condition_variable _changed;
+    const std::shared_ptr<DatabaseMonitor> _monitor = std::make_shared<DatabaseMonitor>();
+    std::mutex &_mutex = _monitor->mutex;
+    std::condition_variable &_changed = _monitor->changed;
+    bool _invalidLimits = false;
+    DatabaseMonitor::Snapshot describe();
     Clock::time_point _expires{};
     uint64_t _epoch = 0;
     Status _status{};

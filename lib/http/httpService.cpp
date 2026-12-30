@@ -2138,13 +2138,17 @@ esp_err_t fnHttpService::api_handler(httpd_req_t *req)
         }
     }
 
+    const bool sql = fnHttpApi::is_sql(req->uri);
     fnHttpApi::response r = fnHttpApi::handle(req->uri, m,
                                               received > 0 ? buf : nullptr,
-                                              (size_t)received);
+                                              sql ? req->content_len : (size_t)received);
 
     httpd_resp_set_status(req, api_status_str(r.status));
     httpd_resp_set_type(req, "application/json");
-    httpd_resp_set_hdr(req, "Access-Control-Allow-Origin", "*");
+    if (sql)
+        httpd_resp_set_hdr(req, "Cache-Control", "no-store");
+    else
+        httpd_resp_set_hdr(req, "Access-Control-Allow-Origin", "*");
     httpd_resp_send(req, r.body.c_str(), r.body.size());
     return ESP_OK;
 }

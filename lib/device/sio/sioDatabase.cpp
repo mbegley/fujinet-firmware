@@ -32,6 +32,7 @@ void sioDatabase::registerConfigured()
     static sioDatabase database(demo, std::move(session));
     database._service.configureQuery(books, std::getenv("FUJINET_CONSOLE_ROOT"));
     SYSTEM_BUS.addDevice(&database, FUJI_DEVICEID::DATABASE);
+    database._service.registerMonitor();
 }
 
 void sioDatabase::sio_process(const FujiSIOPacket &packet)

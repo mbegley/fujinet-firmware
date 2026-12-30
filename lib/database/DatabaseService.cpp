@@ -1,5 +1,6 @@
 #include "DatabaseService.h"
 #include <algorithm>
+#include <atomic>
 #include <cstdlib>
 
 DatabaseService::DatabaseService(const char *path, std::chrono::milliseconds idle)
@@ -22,6 +23,8 @@ void DatabaseService::shutdown()
     {
         std::lock_guard lock(_mutex);
         _stop = true;
+        _monitor->result = {};
+        _monitor->result.state = DatabaseMonitor::State::Stopped;
         if (_console)
             _console->interrupt();
         cancel();
@@ -307,6 +310,7 @@ void DatabaseService::configureQuery(const char *path, const char *root)
         }
         auto limits = QueryLimits::parse(std::getenv("FUJINET_QUERY_MAX_ROWS"),
                                          std::getenv("FUJINET_QUERY_MAX_COLUMNS"));
+        _invalidLimits = !limits;
         if (!limits)
         {
             std::fprintf(stderr, "Q disabled: invalid FUJINET_QUERY_MAX_ROWS or FUJINET_QUERY_MAX_COLUMNS\n");
@@ -399,6 +403,19 @@ void DatabaseService::run()
             if (!_pending && _status.state != State::Opening && _status.state != State::Closing)
                 continue;
         }
+        if (_monitor->pending && !_pending && _status.state != State::Opening && _status.state != State::Closing)
+        {
+            lock.unlock();
+            auto result = describe();
+            lock.lock();
+            if (!_stop)
+            {
+                _monitor->result = std::move(result);
+                _monitor->published = Clock::now();
+                _monitor->pending = false;
+            }
+            continue;
+        }
         State state = _status.state;
         if (state == State::Closed || _status.error == Error::Cleanup)
         {
@@ -450,4 +467,79 @@ void DatabaseService::run()
         _query->clear();
     if (_console)
         _console->clear();
+}
+
+namespace
+{
+std::atomic<std::weak_ptr<DatabaseMonitor>> registeredMonitor;
+}
+
+void DatabaseService::registerMonitor()
+{
+    registeredMonitor.store(_monitor);
+}
+
+DatabaseMonitor::Snapshot DatabaseMonitor::current()
+{
+    auto monitor = registeredMonitor.load().lock();
+    return monitor ? monitor->request() : Snapshot{};
+}
+
+DatabaseMonitor::Snapshot DatabaseMonitor::request()
+{
+    std::unique_lock lock(mutex, std::try_to_lock);
+    if (lock.owns_lock())
+    {
+        if (result.state == State::Stopped)
+            return result;
+        if (result.state == State::Running && std::chrono::steady_clock::now() - published < std::chrono::seconds(1))
+            return result;
+        if (!pending)
+        {
+            pending = true;
+            changed.notify_one();
+        }
+    }
+    Snapshot busy;
+    busy.state = State::Busy;
+    return busy;
+}
+
+DatabaseMonitor::Snapshot DatabaseService::describe()
+{
+    DatabaseMonitor::Snapshot out;
+    out.state = DatabaseMonitor::State::Running;
+    out.demo = !_path.empty();
+    out.invalidLimits = _invalidLimits;
+    DatabaseCatalog *catalog = nullptr;
+    if (_console)
+    {
+        out.console = true;
+        out.consoleWrites = _console->writable();
+        out.consoleCatalog = _console->catalog().configured();
+        if (out.consoleCatalog)
+            catalog = &_console->catalog();
+    }
+    if (_query)
+    {
+        _query->describe(out);
+        if (out.managed)
+            catalog = &_query->catalog();
+    }
+    using Catalog = DatabaseMonitor::Catalog;
+    if (catalog)
+    {
+        if (!catalog->configured())
+            out.catalog = Catalog::Missing;
+        else if (!catalog->privateRoot())
+            out.catalog = Catalog::Invalid;
+        else if (catalog->list(out.names, DatabaseCatalog::scanLimit).is_error())
+        {
+            out.names.clear();
+            out.catalog = Catalog::Limit;
+        }
+        else
+            out.catalog = Catalog::Ready;
+    }
+    return out;
 }

@@ -3,6 +3,7 @@
 #include "QueryText.h"
 #include "QueryEdits.h"
 #include "DatabaseCatalog.h"
+#include "DatabaseMonitor.h"
 #include <array>
 #include <atomic>
 #include <span>
@@ -37,6 +38,7 @@ public:
         bool managed = false, administer = false, writable = false;
     };
     void configure(Permissions permissions) { _permissions = permissions; }
+    void describe(DatabaseMonitor::Snapshot &out) const;
     DatabaseCatalog &catalog() { return _catalog; }
     bool owns(std::string_view name) const;
     success_is_true receive(Bytes data);
@@ -124,6 +126,8 @@ private:
     Error execute(Channel &channel, const std::string &sql, size_t budget);
     Error bindCommand(Channel &channel, std::string_view body, size_t budget);
     Error perform(Channel &channel, size_t budget);
+    std::optional<ReadQuery::Access> aliasAccess(const std::string &canonical, const std::string &fileName,
+                                                 bool confirmed, size_t scanLimit) const;
     Error open(Channel &channel, std::string_view name);
     Error editCommand(Channel &channel, std::string_view body, size_t budget);
     Error catalogCommand(Channel &channel, size_t budget);
