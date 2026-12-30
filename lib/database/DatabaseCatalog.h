@@ -29,6 +29,8 @@ public:
             _aliases.push_back(std::move(path));
     }
     std::function<bool(std::string_view)> peerOwns;
+    std::function<Change(std::string_view)> created;
+    std::function<bool(std::string_view)> protectedName;
     bool reserved(std::string_view name) const;
 
 private:

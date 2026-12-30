@@ -82,6 +82,7 @@ void ConsoleSession::clear()
 {
     _objects = {};
     _database = "demo";
+    _restricted = false;
     if (_db)
         sqlite3_close_v2(_db);
     _db = nullptr;
@@ -215,6 +216,11 @@ void ConsoleSession::navigate(char op, uint16_t handle, Bytes body)
         return fail(Error::Object, "Unknown result");
     auto &result = **slot;
     describe(result);
+    if (_policy && _policy->access(result.database) == SqlSettings::Access::Disabled)
+        return fail(Error::Object, "Database changed. Reopen");
+    if ((op == 'W' || op == 'V') && (_restricted ||
+        (_policy && _policy->access(result.database) != SqlSettings::Access::Write)))
+        return fail(Error::Request, "Read only. Reopen database");
     if (op == 'W' && body.size() >= 7)
         return edit(result, word(body), body.subspan(2));
     if (op == 'V' && body.size() == 2)
@@ -267,7 +273,7 @@ int ConsoleSession::authorize(void *context, int action, const char *a, const ch
     case SQLITE_INSERT:
     case SQLITE_UPDATE:
     case SQLITE_DELETE:
-        if (self._access != Access::Disposable)
+        if (self._restricted || self._access != Access::Disposable)
             return SQLITE_DENY;
         if (!source && !self._mutation && a && std::string_view(a) != "sqlite_master")
             self._mutation = action;
@@ -284,7 +290,7 @@ int ConsoleSession::authorize(void *context, int action, const char *a, const ch
         [[fallthrough]];
     case SQLITE_TRANSACTION:
     case SQLITE_SAVEPOINT:
-        return self._access == Access::Disposable ? SQLITE_OK : SQLITE_DENY;
+        return !self._restricted && self._access == Access::Disposable ? SQLITE_OK : SQLITE_DENY;
     case SQLITE_READ:
     case SQLITE_SELECT:
     case SQLITE_RECURSIVE:
@@ -302,14 +308,18 @@ int ConsoleSession::authorize(void *context, int action, const char *a, const ch
 
 int ConsoleSession::connect()
 {
+    auto access = _policy ? _policy->access(_database) : SqlSettings::Access::Write;
+    if (_database.empty() || access == SqlSettings::Access::Disabled)
+        return SQLITE_AUTH;
     if (_db)
         return SQLITE_OK;
-    int flags = _access == Access::Disposable ? SQLITE_OPEN_READWRITE : SQLITE_OPEN_READONLY;
+    _restricted = access == SqlSettings::Access::Read;
+    int flags = !_restricted && _access == Access::Disposable ? SQLITE_OPEN_READWRITE : SQLITE_OPEN_READONLY;
     auto file = _database == "demo" ? _path : _catalog.lookup(_database).string();
     if (file.empty())
         return SQLITE_CANTOPEN;
     int rc = sqlite3_open_v2(file.c_str(), &_db, flags | SQLITE_OPEN_NOFOLLOW, nullptr);
-    if (rc == SQLITE_OK && _access == Access::Disposable)
+    if (rc == SQLITE_OK && !_restricted && _access == Access::Disposable)
         rc = sqlite3_exec(_db, "PRAGMA max_page_count=2048", nullptr, nullptr, nullptr);
     if (rc == SQLITE_OK)
         rc = sqlite3_db_config(_db, SQLITE_DBCONFIG_ENABLE_FKEY, 1, nullptr);
@@ -537,6 +547,8 @@ bool ConsoleSession::owns(std::string_view name) const
 
 void ConsoleSession::manage(char op, std::string_view name)
 {
+    if (_catalogPaused && !(op == 'U' && name == "demo"))
+        return fail(Error::Request, "Catalog paused until restart");
     if (op == 'H' && name.empty())
     {
         std::vector<std::string> names{"demo"};
@@ -559,8 +571,9 @@ void ConsoleSession::manage(char op, std::string_view name)
     }
     if (op == 'U')
     {
-        if (name == _database)
+        if (name == _database && !_restricted)
             return;
+        auto restricted = _restricted;
         sqlite3 *previous = _db;
         auto previousName = _database;
         _db = nullptr;
@@ -570,6 +583,7 @@ void ConsoleSession::manage(char op, std::string_view name)
         {
             _database = previousName;
             _db = previous;
+            _restricted = restricted;
             return fail(Error::Storage, "Cannot open database", rc);
         }
         if (previous)

@@ -41,7 +41,7 @@ void DatabaseService::touch()
 success_is_true DatabaseService::open(std::string_view name)
 {
     std::lock_guard lock(_mutex);
-    if (_stop || _path.empty() || name != "demo")
+    if (_stop || _changing || _blocked || _path.empty() || name != "demo")
         RETURN_ERROR_AS_FALSE();
     if (_status.state == State::Closed)
     {
@@ -58,7 +58,7 @@ success_is_true DatabaseService::open(std::string_view name)
 success_is_true DatabaseService::execute(uint16_t id, std::string_view sql)
 {
     std::lock_guard lock(_mutex);
-    if (!id || sql != fnDatabase::query || id < _status.request)
+    if (_changing || _blocked || !id || sql != fnDatabase::query || id < _status.request)
         RETURN_ERROR_AS_FALSE();
     // With exactly one allowed statement, equal IDs imply identical payloads.
     if (id != _status.request)
@@ -244,7 +244,7 @@ int DatabaseService::append(Scan &scan, const uint8_t *data, size_t length)
 success_is_true DatabaseService::abortRequest(ConsoleSession::Bytes identity)
 {
     std::lock_guard lock(_mutex);
-    if (_stop || !_console)
+    if (_stop || _changing || _blocked || !_console)
         RETURN_ERROR_AS_FALSE();
     return _console->abortRequest(identity);
 }
@@ -252,7 +252,7 @@ success_is_true DatabaseService::abortRequest(ConsoleSession::Bytes identity)
 success_is_true DatabaseService::submit(ConsoleSession::Bytes request)
 {
     std::lock_guard lock(_mutex);
-    if (_stop || !_console || _console->submit(request).is_error())
+    if (_stop || _changing || _blocked || !_console || _console->submit(request).is_error())
         RETURN_ERROR_AS_FALSE();
     _changed.notify_one();
     RETURN_SUCCESS_AS_TRUE();
@@ -261,7 +261,7 @@ success_is_true DatabaseService::submit(ConsoleSession::Bytes request)
 success_is_true DatabaseService::inspect(ConsoleSession::Status &status)
 {
     std::lock_guard lock(_mutex);
-    if (_stop || !_console)
+    if (_stop || _changing || !_console)
         RETURN_ERROR_AS_FALSE();
     status = _console->status();
     RETURN_SUCCESS_AS_TRUE();
@@ -270,7 +270,7 @@ success_is_true DatabaseService::inspect(ConsoleSession::Status &status)
 success_is_true DatabaseService::page(uint16_t number, std::array<uint8_t, 256> &data)
 {
     std::lock_guard lock(_mutex);
-    if (_stop || !_console)
+    if (_stop || _changing || _blocked || !_console)
         RETURN_ERROR_AS_FALSE();
     return _console->page(number, data);
 }
@@ -299,7 +299,7 @@ bool DatabaseService::queryEnabled(const char *path)
 void DatabaseService::configureQuery(const char *path, const char *root)
 {
     std::lock_guard lock(_mutex);
-    if (!_query && queryEnabled(path))
+    if (!_query && (queryEnabled(path) || (_store.active.enabled && (_store.saved.enabled || _store.active.managed))))
     {
         auto archive = std::getenv("FUJINET_QUERY_ARCHIVE_DB");
         if (_console)
@@ -310,6 +310,8 @@ void DatabaseService::configureQuery(const char *path, const char *root)
         }
         auto limits = QueryLimits::parse(std::getenv("FUJINET_QUERY_MAX_ROWS"),
                                          std::getenv("FUJINET_QUERY_MAX_COLUMNS"));
+        if (!_store.file.empty() && limits)
+            limits = QueryLimits{static_cast<uint16_t>(_store.active.rows), static_cast<uint16_t>(_store.active.columns)};
         _invalidLimits = !limits;
         if (!limits)
         {
@@ -322,6 +324,15 @@ void DatabaseService::configureQuery(const char *path, const char *root)
         _query = std::make_unique<QueryProtocol>(path ? path : "", root,
             path && *path ? archive : nullptr, access, *limits);
         _query->configure(permissions());
+        if (!_store.file.empty())
+        {
+            auto &active = _store.active;
+            _query->configure({active.managed, active.catalog, active.writes});
+            _query->_cleanMinutes = active.idle;
+            _query->_uploadMinutes = active.upload;
+            _query->_policy = &active;
+            attachPolicy(_query->catalog());
+        }
         _query->catalog().protect(_path);
         if (archive && (!path || !*path))
             _query->catalog().protect(archive);
@@ -337,7 +348,7 @@ void DatabaseService::configureQuery(const char *path, const char *root)
 success_is_true DatabaseService::queryWrite(char command, QueryProtocol::Bytes data)
 {
     std::lock_guard lock(_mutex);
-    if (_stop || !_query)
+    if (_stop || _changing || _blocked || !_query)
         RETURN_ERROR_AS_FALSE();
     if (command == 'K')
         return _query->acknowledge(data);
@@ -350,7 +361,7 @@ success_is_true DatabaseService::queryWrite(char command, QueryProtocol::Bytes d
 success_is_true DatabaseService::queryRead(char command, uint16_t aux, QueryProtocol::Frame &data, size_t &size)
 {
     std::lock_guard lock(_mutex);
-    if (_stop || !_query)
+    if (_stop || _changing || !_query)
         RETURN_ERROR_AS_FALSE();
     return _query->read(command, aux, data, size);
 }
@@ -363,9 +374,11 @@ DatabaseService::Clock::time_point DatabaseService::serviceClients(std::unique_l
         _query->process(_console ? _console->spoolBytes() : 0);
         lock.lock();
         _query->deliver();
+        ++_activity;
     }
     if (_query && Clock::now() >= _query->expiry())
     {
+        ++_activity;
         _query->expire(Clock::now());
         lock.unlock();
         _query->clearExpired();
@@ -377,9 +390,11 @@ DatabaseService::Clock::time_point DatabaseService::serviceClients(std::unique_l
         _console->process();
         lock.lock();
         _console->deliver();
+        ++_activity;
     }
     if (_console && Clock::now() >= _console->expiry())
     {
+        ++_activity;
         _console->expire();
         lock.unlock();
         _console->clear();
@@ -396,12 +411,37 @@ void DatabaseService::run()
     while (!_stop)
     {
         auto expiry = serviceClients(lock);
+        if (_store.damaged)
+            _blocked = true;
         if (_stop)
             break;
         if ((_query && _query->pending()) || (_console && _console->pending()))
         {
             if (!_pending && _status.state != State::Opening && _status.state != State::Closing)
                 continue;
+        }
+        if (_monitor->job && !_pending && _status.state != State::Opening && _status.state != State::Closing)
+        {
+            _changing = true;
+            auto job = *_monitor->job;
+            SqlOutcome outcome;
+            outcome.id = job.id;
+            bool late = Clock::now() - _monitor->submitted > std::chrono::seconds(5);
+            lock.unlock();
+            if (late)
+                outcome.state = "expired";
+            else
+                administer(job, outcome);
+            lock.lock();
+            _blocked = _store.blocked || _store.damaged;
+            _changing = false;
+            _monitor->history.emplace_back(std::move(job), std::move(outcome));
+            if (_monitor->history.size() > 8)
+                _monitor->history.pop_front();
+            _monitor->job.reset();
+            _monitor->published = {};
+            _monitor->pending = true;
+            continue;
         }
         if (_monitor->pending && !_pending && _status.state != State::Opening && _status.state != State::Closing)
         {
@@ -492,7 +532,7 @@ DatabaseMonitor::Snapshot DatabaseMonitor::request()
     {
         if (result.state == State::Stopped)
             return result;
-        if (result.state == State::Running && std::chrono::steady_clock::now() - published < std::chrono::seconds(1))
+        if ((result.state == State::Running || published != std::chrono::steady_clock::time_point{}) && std::chrono::steady_clock::now() - published < std::chrono::seconds(1))
             return result;
         if (!pending)
         {
@@ -508,7 +548,11 @@ DatabaseMonitor::Snapshot DatabaseMonitor::request()
 DatabaseMonitor::Snapshot DatabaseService::describe()
 {
     DatabaseMonitor::Snapshot out;
-    out.state = DatabaseMonitor::State::Running;
+    out.store = _store;
+    for (const auto &item : _monitor->history)
+        out.outcomes.push_back(item.second);
+    out.state = !_store.file.empty() && !_store.active.enabled ?
+        DatabaseMonitor::State::Unconfigured : DatabaseMonitor::State::Running;
     out.demo = !_path.empty();
     out.invalidLimits = _invalidLimits;
     DatabaseCatalog *catalog = nullptr;
@@ -541,5 +585,26 @@ DatabaseMonitor::Snapshot DatabaseService::describe()
         else
             out.catalog = Catalog::Ready;
     }
+    for (const auto &name : out.names)
+        out.entries[name] = {_store.active.identity(name), _store.active.access(name)};
     return out;
+}
+
+int DatabaseMonitor::enqueue(SqlChange change)
+{
+    auto monitor = registeredMonitor.load().lock();
+    if (!monitor)
+        return 503;
+    std::unique_lock lock(monitor->mutex, std::try_to_lock);
+    if (!lock.owns_lock() || monitor->result.state == State::Stopped)
+        return 503;
+    for (const auto &item : monitor->history)
+        if (item.first.id == change.id)
+            return item.first == change ? 200 : 409;
+    if (monitor->job)
+        return *monitor->job == change ? 202 : 409;
+    monitor->job = std::move(change);
+    monitor->submitted = std::chrono::steady_clock::now();
+    monitor->changed.notify_one();
+    return 202;
 }

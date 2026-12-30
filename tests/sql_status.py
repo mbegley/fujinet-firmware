@@ -48,13 +48,13 @@ def view(port, cookie=''):
 
 
 @contextmanager
-def instance(dist, **options):
+def instance(dist, config_dir=None, **options):
     with tempfile.TemporaryDirectory() as tmp, socket.socket() as sock, socket.socket(type=socket.SOCK_DGRAM) as hub:
         cwd = Path(tmp)
         (cwd/'SD').mkdir()
         shutil.copytree(dist/'data', cwd/'data', ignore=shutil.ignore_patterns('fnpassword'))
         hub.bind(('127.0.0.1', 0))
-        config = cwd/'test.ini'
+        config = (config_dir or cwd)/'test.ini'
         config.write_text('[General]\nconfigenabled=0\n[BOIP]\nenabled=1\nhost=127.0.0.1\n'
                           f'port={hub.getsockname()[1]}\n')
         sock.bind(('127.0.0.1', 0))

@@ -1,6 +1,8 @@
 add_library(fuji_database STATIC
     fnDatabase.cpp
     DatabaseService.cpp
+    SqlSettings.cpp
+    SqlAdministration.cpp
     ReadQuery.cpp
     QueryEdits.cpp
     Persistence.cpp

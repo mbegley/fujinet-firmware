@@ -10,6 +10,7 @@
 #include <string>
 #include <string_view>
 #include <sqlite3.h>
+#include "SqlSettings.h"
 
 class ConsoleSession
 {
@@ -72,6 +73,9 @@ private:
     static int progress(void *);
 
     const std::string _path;
+    friend class DatabaseService;
+    const SqlSettings *_policy = nullptr;
+    bool _restricted = false, _catalogPaused = false;
     const Access _access;
     DatabaseCatalog _catalog;
     std::string _database = "demo";

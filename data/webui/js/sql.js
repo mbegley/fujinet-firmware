@@ -20,6 +20,7 @@
     'read-only': 'Read only',
     'confirmed-write': 'Writes with confirmed open',
     'console-only': 'Console only',
+    disabled: 'Disabled',
     unavailable: 'Unavailable'
   };
 
@@ -67,9 +68,126 @@
     }
   }
 
+  const admin = document.getElementById('sql-admin');
+  const message = document.getElementById('sql-message');
+  const endpoint = '/api/v1/sql/admin';
+  const labels = {
+    enabled: 'Enable service', root: 'Private directory', managed: 'Q managed read',
+    writes: 'Q managed write', catalog: 'Q create/drop', rows: 'Result rows',
+    columns: 'Columns', idle: 'Idle minutes', upload: 'Upload minutes'
+  };
+
+  function element(parent, tag, text = '') {
+    const node = document.createElement(tag);
+    node.textContent = text;
+    parent.append(node);
+    return node;
+  }
+
+  async function settings(id) {
+    for (let attempt = 0; attempt < 40; attempt++) {
+      const response = await fetch(endpoint, {cache: 'no-store', mode: 'same-origin'});
+      if (!response.ok) throw new Error('Administration unavailable. Reload to sign in.');
+      const data = await response.json();
+      if (response.status === 200 && (!id || data.operations.some(op => op.id === id))) return data;
+      await new Promise(resolve => setTimeout(resolve, 250));
+    }
+    throw new Error('Outcome unknown. Refresh to check recent operations before retrying.');
+  }
+
+  async function submit(change, scope, confirmation = '') {
+    const id = Array.from(crypto.getRandomValues(new Uint8Array(12)), n => n.toString(16).padStart(2, '0')).join('');
+    message.textContent = 'Checking changes…';
+    admin.querySelectorAll('button').forEach(button => { button.disabled = true; });
+    try {
+      const response = await fetch(endpoint, {
+        method: 'POST', mode: 'same-origin', cache: 'no-store',
+        headers: {'Content-Type': 'application/json', 'X-FujiNet-SQL': '1'},
+        body: JSON.stringify({...change, id, confirmation})
+      });
+      if (!response.ok) throw new Error('Request rejected. Check settings, refresh and verify your session.');
+      const data = await settings(id);
+      const op = data.operations.find(item => item.id === id);
+      const counts = op.connections + ' connections, ' + op.dirty + ' dirty results, ' +
+        op.transactions + ' transactions, ' + op.uploads + ' uploads, ' + op.receipts + ' unresolved outcomes.';
+      message.textContent = scope + ' — ' + op.state + '. ' + counts;
+      if (op.state === 'conflict' && op.confirmation && !confirmation &&
+          confirm(scope + '\n' + counts + '\nDiscard affected unsaved changes and roll back transactions? This cannot be undone.')) {
+        return submit(change, scope, op.confirmation);
+      }
+      await load();
+    } catch (error) {
+      message.textContent = error.message + ' Operation ' + id;
+    }
+  }
+
+  function controls(data) {
+    admin.replaceChildren();
+    if (data.damaged) {
+      element(admin, 'p', 'SQL configuration unavailable. Check the private settings file and root before restarting.');
+      return;
+    }
+    if (data.restart) element(admin, 'p', 'Restart required. ' + (data.blocked ? 'Application access paused.' : ''));
+    if (data.overrides.length) element(admin, 'p', 'Startup environment: ' + data.overrides.join(', '));
+    const form = element(admin, 'form');
+    const box = element(form, 'fieldset');
+    box.disabled = data.restart;
+    element(box, 'legend', 'Saved settings · revision ' + data.saved.revision);
+    element(box, 'p', 'Service and directory changes require a restart. Use an existing owner-only directory outside SD and web files.');
+    const inputs = {};
+    for (const [key, label] of Object.entries(labels)) {
+      const row = element(box, 'label', label);
+      const input = inputs[key] = element(row, 'input');
+      const value = data.saved[key];
+      if (typeof value === 'boolean') {
+        input.type = 'checkbox';
+        input.checked = value;
+      } else {
+        input.value = value;
+        if (typeof value === 'number') {
+          input.type = 'number';
+          input.min = 1;
+          input.max = {rows: 32768, columns: 32}[key] || 65535;
+          input.required = true;
+        } else input.maxLength = 512;
+      }
+      element(row, 'small', 'Effective: ' + (data.effective[key] === '' ? 'unset' : data.effective[key]));
+    }
+    element(box, 'button', 'Save settings').type = 'submit';
+    form.onsubmit = event => {
+      event.preventDefault();
+      const change = {revision: data.saved.revision};
+      const summary = [];
+      for (const [key, input] of Object.entries(inputs)) {
+        change[key] = input.type === 'checkbox' ? input.checked : input.type === 'number' ? input.valueAsNumber : input.value;
+        if (change[key] !== data.saved[key]) summary.push(labels[key] + ' → ' + change[key]);
+      }
+      if (summary.length) submit(change, 'Entire SQL service · ' + summary.join(', '));
+    };
+    for (const policy of data.policies) {
+      const group = element(admin, 'fieldset');
+      group.disabled = data.restart || !policy.identity;
+      element(group, 'legend', policy.name);
+      const select = element(element(group, 'label', 'Local policy'), 'select');
+      for (const [value, label] of [['disabled','Disabled'], ['read','Read only'], ['write','Read/write']]) {
+        element(select, 'option', label).value = value;
+      }
+      select.value = policy.access;
+      element(group, 'button', 'Apply policy').onclick = () => submit({
+        ...policy, access: select.value, revision: data.saved.revision
+      }, policy.name + ' → ' + select.selectedOptions[0].text);
+    }
+    if (data.operations.length) {
+      const recent = element(admin, 'details');
+      element(recent, 'summary', 'Recent operations');
+      for (const op of data.operations) element(recent, 'p', op.id + ' · ' + op.state);
+    }
+  }
+
   async function load() {
     if (refresh.disabled || !toggle.checked) return;
     refresh.disabled = true;
+    admin.replaceChildren();
     details.replaceChildren();
     rows.replaceChildren();
     table.hidden = true;
@@ -87,6 +205,7 @@
         const data = await response.json();
         if (data.state !== 'busy' || attempt === 3) {
           render(data);
+          if (data.compiled && ['running', 'unconfigured'].includes(data.state)) controls(await settings());
           return;
         }
         await new Promise(resolve => setTimeout(resolve, 200));

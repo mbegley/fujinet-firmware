@@ -1827,7 +1827,7 @@
 			<section class="module" id="sql-databases" data-experimental aria-labelledby="sql-title">
 				<header class="module-header" id="sql-title">SQL Databases</header>
 				<div class="sql-content">
-					<p id="sql-warning" hidden><strong>Open access.</strong> Anyone who can reach this device can view database settings and names. Set a Device Password in the experimental settings.</p>
+					<p id="sql-warning" hidden><strong>Open access.</strong> Anyone who can reach this device can view and change SQL settings and permissions when SQL support is installed. Set a Device Password in the experimental settings.</p>
 					<p role="status">Enable experimental features to view status.</p>
 					<dl></dl>
 					<table hidden>
@@ -1835,8 +1835,10 @@
 						<thead><tr><th scope="col">Database</th><th scope="col">Source</th><th scope="col">Application policy</th></tr></thead>
 						<tbody></tbody>
 					</table>
-					<p>Read-only view. Grants apply to eligible files and new opens. Remote SQL and browser editing are not implemented.</p>
+					<p>Local grants remain subject to confirmed opens. Remote SQL is disabled. Locked or WAL files may be omitted.</p>
 					<button type="button">Refresh status</button>
+					<p id="sql-message" aria-live="polite"></p>
+					<div id="sql-admin"></div>
 				</div>
 				<script>
 					document.getElementById('sql-warning').hidden = '<%FN_PASSWORD_SET%>' === '1';

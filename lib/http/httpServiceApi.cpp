@@ -1,6 +1,7 @@
 #include "httpServiceApi.h"
 #ifdef FN_ENABLE_DATABASE
 #include "DatabaseService.h"
+#include <algorithm>
 #endif
 
 #include "compat_string.h"
@@ -572,6 +573,147 @@ fnHttpApi::response h_wifi_status(const request &)
     return from_cjson(root);
 }
 
+#ifdef FN_ENABLE_DATABASE
+const char *policyName(SqlSettings::Access access)
+{
+    using Access = SqlSettings::Access;
+    return access == Access::Read ? "read" : access == Access::Write ? "write" : "disabled";
+}
+
+void settingsJson(cJSON *object, const SqlSettings &s)
+{
+    cJSON_AddNumberToObject(object, "revision", s.revision);
+    cJSON_AddBoolToObject(object, "enabled", s.enabled);
+    cJSON_AddBoolToObject(object, "managed", s.managed);
+    cJSON_AddBoolToObject(object, "writes", s.writes);
+    cJSON_AddBoolToObject(object, "catalog", s.catalog);
+    cJSON_AddNumberToObject(object, "rows", s.rows);
+    cJSON_AddNumberToObject(object, "columns", s.columns);
+    cJSON_AddNumberToObject(object, "idle", s.idle);
+    cJSON_AddNumberToObject(object, "upload", s.upload);
+    cJSON_AddStringToObject(object, "root", s.root.c_str());
+}
+
+std::optional<SqlChange> parseChange(const request &r)
+{
+    if (!r.body || !r.body_len || r.body_len > 2048)
+        return {};
+    std::string data(r.body, r.body_len);
+    if (data.find('\0') != data.npos || data.find("\\u") != data.npos ||
+        data.find_first_of("[]") != data.npos || std::count(data.begin(), data.end(), '{') != 1)
+        return {};
+    std::unique_ptr<cJSON, decltype(&cJSON_Delete)> json(cJSON_ParseWithOpts(data.c_str(), nullptr, 1), cJSON_Delete);
+    if (!cJSON_IsObject(json.get()))
+        return {};
+    int fields = 0;
+    auto get = [&](const char *key) {
+        ++fields;
+        return cJSON_GetObjectItemCaseSensitive(json.get(), key);
+    };
+    auto number = [&](const char *key, unsigned &value) {
+        auto item = get(key);
+        if (!cJSON_IsNumber(item) || !(item->valuedouble >= 0 && item->valuedouble <= 2147483647))
+            return false;
+        value = static_cast<unsigned>(item->valuedouble);
+        return value == item->valuedouble;
+    };
+    auto flag = [&](const char *key, bool &value) {
+        auto item = get(key);
+        value = cJSON_IsTrue(item);
+        return cJSON_IsBool(item);
+    };
+    auto text = [&](const char *key, std::string &value, size_t size) {
+        auto item = get(key);
+        if (!cJSON_IsString(item))
+            return false;
+        value = item->valuestring;
+        return value.size() <= size;
+    };
+    SqlChange job;
+    auto &s = job.settings;
+    if (!text("id", job.id, 64) || job.id.size() < 8 ||
+        job.id.find_first_not_of("0123456789abcdef-") != job.id.npos ||
+        !number("revision", s.revision) || !text("confirmation", job.confirmation, 32))
+        return {};
+    if (cJSON_GetObjectItemCaseSensitive(json.get(), "name"))
+    {
+        std::string level;
+        if (!text("name", job.name, 64) || !DatabaseCatalog::valid(job.name) ||
+            !text("identity", job.identity, 128) || job.identity.empty() || !text("access", level, 10))
+            return {};
+        using Access = SqlSettings::Access;
+        if (level == "read")
+            job.access = Access::Read;
+        else if (level == "write")
+            job.access = Access::Write;
+        else if (level != "disabled")
+            return {};
+    }
+    else if (!flag("enabled", s.enabled) || !flag("managed", s.managed) ||
+        !flag("writes", s.writes) || !flag("catalog", s.catalog) || !text("root", s.root, 512) ||
+        !number("rows", s.rows) || !number("columns", s.columns) ||
+        !number("idle", s.idle) || !number("upload", s.upload) || !s.valid())
+        return {};
+    if (fields != cJSON_GetArraySize(json.get()))
+        return {};
+    return job;
+}
+
+fnHttpApi::response h_sql_admin(const request &r)
+{
+    if (r.has_query || (r.m == fnHttpApi::method::GET && r.body_len))
+        return json_error("unexpected request data", 400);
+    if (r.m == fnHttpApi::method::POST)
+    {
+        auto job = parseChange(r);
+        if (!job)
+            return json_error("invalid SQL settings", 400);
+        int status = DatabaseMonitor::enqueue(*job);
+        if (status >= 400)
+            return json_error("busy or duplicate ID", status);
+        return {"{\"id\":\"" + job->id + "\"}", status};
+    }
+    auto info = DatabaseMonitor::current();
+    if (info.state == DatabaseMonitor::State::Busy)
+        return {"{\"state\":\"busy\"}", 202};
+    if (info.store.file.empty())
+        return json_error("unavailable", 503);
+    auto *root = cJSON_CreateObject();
+    settingsJson(cJSON_AddObjectToObject(root, "saved"), info.store.saved);
+    settingsJson(cJSON_AddObjectToObject(root, "effective"), info.store.active);
+    cJSON_AddBoolToObject(root, "restart", info.store.restart);
+    cJSON_AddBoolToObject(root, "blocked", info.store.blocked);
+    cJSON_AddBoolToObject(root, "damaged", info.store.damaged);
+    auto *sources = cJSON_AddArrayToObject(root, "overrides");
+    for (const auto &source : info.store.sources)
+        cJSON_AddItemToArray(sources, cJSON_CreateString(source.c_str()));
+    auto *entries = cJSON_AddArrayToObject(root, "policies");
+    for (const auto &[name, rule] : info.entries)
+    {
+        auto *item = cJSON_CreateObject();
+        cJSON_AddItemToArray(entries, item);
+        cJSON_AddStringToObject(item, "name", name.c_str());
+        cJSON_AddStringToObject(item, "identity", rule.identity.c_str());
+        cJSON_AddStringToObject(item, "access", policyName(rule.access));
+    }
+    auto *history = cJSON_AddArrayToObject(root, "operations");
+    for (const auto &op : info.outcomes)
+    {
+        auto *item = cJSON_CreateObject();
+        cJSON_AddItemToArray(history, item);
+        cJSON_AddStringToObject(item, "id", op.id.c_str());
+        cJSON_AddStringToObject(item, "state", op.state.c_str());
+        cJSON_AddStringToObject(item, "confirmation", op.confirmation.c_str());
+        cJSON_AddNumberToObject(item, "connections", op.connections);
+        cJSON_AddNumberToObject(item, "dirty", op.dirty);
+        cJSON_AddNumberToObject(item, "transactions", op.transactions);
+        cJSON_AddNumberToObject(item, "uploads", op.uploads);
+        cJSON_AddNumberToObject(item, "receipts", op.receipts);
+    }
+    return from_cjson(root);
+}
+#endif
+
 fnHttpApi::response h_sql(const request &r)
 {
     if (r.body_len || r.has_query)
@@ -636,13 +778,21 @@ fnHttpApi::response h_sql(const request &r)
     if (info.archive)
         add("archive", "alias", info.archiveAvailable ? "read-only" : "unavailable");
     for (const auto &name : info.names)
-        add(name.c_str(), "managed", !info.managed ? "console-only" : info.managedWrites ? "confirmed-write" : "read-only");
+    {
+        const auto level = info.entries.at(name).access;
+        add(name.c_str(), "managed", level == SqlSettings::Access::Disabled ? "disabled" :
+            !info.managed ? "console-only" : info.managedWrites && level == SqlSettings::Access::Write ?
+            "confirmed-write" : "read-only");
+    }
     return from_cjson(root);
 #endif
 }
 
 // Route table. Order only matters for readability; matching is by pattern.
 const route routes[] = {
+#ifdef FN_ENABLE_DATABASE
+    {FN_API_ROOT "/sql/admin", M_GET | M_POST, h_sql_admin},
+#endif
     {FN_API_ROOT "/sql",            M_GET,            h_sql},
     {FN_API_ROOT "/status",         M_GET,            h_status},
     {FN_API_ROOT "/drives",         M_GET,            h_drives},

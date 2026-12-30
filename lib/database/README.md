@@ -165,3 +165,46 @@ omits WAL-format databases to avoid creating shared-memory files. An incomplete
 scan returns no managed names. Permissions describe policy for new local opens.
 A listed alias does not guarantee a successful SQLite open or a grant to an
 existing session. The summary excludes paths, rows and live transaction state.
+
+### Persistent administration on Linux
+
+The PC device owner starts one worker even before SQL is enabled. It registers
+no SIO device in that state. The selected config path determines the companion
+file (`test.ini.sql` for `-c test.ini`). Keep that config and its directory
+private, writable by the operator and outside all exported trees. Use one
+process per config. No file is created by reading status. Keep the companion
+with the INI. Removing it restores legacy startup behavior.
+
+The versioned file contains settings, a revision, at most 16 named policies
+and a checksum for accidental corruption. Saving writes a private exclusive
+`.new` file, syncs, closes and verifies it, rechecks the previous revision,
+renames it and syncs the directory. Failure before replacement preserves the
+old configuration and edits. On an uncertain result stop application work,
+inspect the file and reconcile changes before restart. A leftover staging
+file prevents writes until the operator checks it with the service stopped.
+Do not delete a damaged policy to clear an error.
+
+Use an existing absolute private directory with no symlinks outside data
+and SD. Settings default to service off, no managed grants, 4096 rows,
+16 columns and 60/5 minutes idle/upload. The UI accepts up to 32768 rows,
+32 columns and 65535 minutes. Upload is capped at idle. Existing startup
+environment variables override corresponding settings. Explicit paths and
+grants can start the service even with the saved switch off. Review the
+effective values before restarting. Enabling or changing root requires a
+manual restart. No files move. A pending disable fences application work.
+A pending root change pauses catalog access while aliases remain separate.
+
+Policies limit managed Q and SQL Manager access. Q managed read, write
+and catalog grants are separate from the SQL Manager disposable-write gate.
+New files and existing files without a rule inherit the existing gates.
+Explicit rules bind to the Linux file device, inode and birth time.
+A changed identity fails closed. Filesystems without birth time cannot
+receive new rules. Do not replace files externally. Existing catalog
+creation refreshes a previous identity after successful creation.
+No application schema holds policy metadata.
+
+A reduction preserves clean Q results on read-only handles. A disabled
+connection, or a forced discard of staged Q work, requires reopening.
+Increases require an explicit open for write access. An accepted change
+does not commit or save another client's work. Resolve unconfirmed outcomes
+before retrying. Snapshot quotas remain fixed.

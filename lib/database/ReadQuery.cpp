@@ -904,3 +904,12 @@ QueryProjection::Error QueryProjection::resolve(const ResultSnapshot &result, st
     order.swap(selected);
     return Error::None;
 }
+
+int ReadQuery::rollbackForAdministration()
+{
+    if (!transaction())
+        return SQLITE_OK;
+    sqlite3_progress_handler(_connection, 0, nullptr, nullptr);
+    sqlite3_set_authorizer(_connection, nullptr, nullptr);
+    return sqlite3_exec(_connection, "ROLLBACK", nullptr, nullptr, nullptr);
+}

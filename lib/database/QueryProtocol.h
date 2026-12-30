@@ -119,7 +119,9 @@ private:
         void clear();
     };
     std::array<QueryText::Diagnostic, control> _failedOpen{};
-    const QueryLimits _limits;
+    friend class DatabaseService;
+    QueryLimits _limits;
+    const SqlSettings *_policy = nullptr;
     uint16_t _cleanMinutes, _uploadMinutes;
     Error inspect(Channel &channel, std::string_view body, size_t budget);
     Error select(Channel &channel, std::string_view body);

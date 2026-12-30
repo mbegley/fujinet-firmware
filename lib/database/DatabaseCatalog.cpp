@@ -209,7 +209,7 @@ DatabaseCatalog::Change DatabaseCatalog::create(std::string_view name) const
         rc = sqlite3_exec(db, "PRAGMA application_id=0x46554a49", nullptr, nullptr, nullptr);
     int closed = sqlite3_close_v2(db);
     if (rc == SQLITE_OK && closed == SQLITE_OK)
-        return Change::Complete;
+        return created ? created(name) : Change::Complete;
     std::error_code ec;
     if (!fs::remove(file, ec) || ec || !safeSidecars(file, false))
         return Change::Uncertain;
@@ -218,7 +218,7 @@ DatabaseCatalog::Change DatabaseCatalog::create(std::string_view name) const
 
 DatabaseCatalog::Change DatabaseCatalog::remove(std::string_view name) const
 {
-    if (!valid(name) || (peerOwns && peerOwns(name)))
+    if (!valid(name) || (protectedName && protectedName(name)) || (peerOwns && peerOwns(name)))
         return Change::Rejected;
     auto file = lookup(name);
     if (file.empty() || !safeSidecars(file, false))

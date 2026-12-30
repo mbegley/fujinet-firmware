@@ -845,5 +845,10 @@ select:focus+.focus {
 #sql-databases table { width: 100%; border-collapse: collapse; }
 #sql-databases th, #sql-databases td { text-align: left; padding: .4rem; border-bottom: 1px solid; overflow-wrap: anywhere; }
 #sql-databases caption { font-weight: bold; text-align: left; }
+#sql-admin label { display:grid; grid-template-columns: 44% 1fr; margin: .6rem 0; align-items:center; }
+#sql-admin input, #sql-admin select { min-width:0; max-width:100%; justify-self:start; }
+#sql-admin small { grid-column:2; overflow-wrap:anywhere; }
+#sql-admin fieldset { margin:.8rem 0; min-width:0; }
+#sql-message { font-weight:bold; overflow-wrap:anywhere; }
 #sql-warning { border-left: .3rem solid currentColor; padding-left: .6rem; }
 {% endif %}

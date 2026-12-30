@@ -1,0 +1,248 @@
+#include "DatabaseService.h"
+#include <algorithm>
+
+using Access = SqlSettings::Access;
+
+void DatabaseService::configureStore(SqlStore store)
+{
+    std::lock_guard lock(_mutex);
+    _store = std::move(store);
+    if (_console)
+    {
+        _console->_policy = &_store.active;
+        attachPolicy(_console->catalog());
+    }
+}
+
+void DatabaseService::attachPolicy(DatabaseCatalog &catalog)
+{
+    catalog.protectedName = [this](std::string_view name) {
+        return _store.active.access(std::string(name)) != Access::Write;
+    };
+    catalog.created = [this](std::string_view name) {
+        using Change = DatabaseCatalog::Change;
+        auto next = _store.saved;
+        if (!next.rules.contains(std::string(name)))
+            return Change::Complete;
+        auto identity = _store.active.identity(std::string(name));
+        next.rules[std::string(name)] = {identity, Access::Write};
+        ++next.revision;
+        if (identity.empty() || _store.persist(next) != SqlStore::Result::Saved)
+        {
+            _store.damaged = true;
+            return Change::Uncertain;
+        }
+        _store.saved = next;
+        _store.active.rules = next.rules;
+        _store.active.revision = next.revision;
+        return Change::Complete;
+    };
+}
+
+void DatabaseService::administer(const SqlChange &job, SqlOutcome &out)
+{
+    out.state = "stale";
+    if (_store.damaged || _store.restart || job.settings.revision != _store.saved.revision)
+        return;
+    auto next = job.settings;
+    next.rules = _store.saved.rules;
+    const auto &old = _store.active;
+    if (!job.name.empty())
+    {
+        auto fresh = describe();
+        auto entry = fresh.entries.find(job.name);
+        if (entry == fresh.entries.end() || job.identity.empty() || entry->second.identity != job.identity)
+            return;
+        next = _store.saved;
+        next.rules[job.name] = {job.identity, job.access};
+    }
+    if (!next.valid() || !_store.safeRoot(next.root) || next.rules.size() > 16)
+    {
+        out.state = "invalid";
+        return;
+    }
+    ++next.revision;
+    std::vector<std::string> sources;
+    auto desired = next.effective(sources);
+    bool restart = desired.enabled != old.enabled || desired.root != old.root;
+    bool drain = old.enabled && !desired.enabled;
+    bool rootChange = old.enabled && desired.root != old.root;
+    auto restriction = [&](const std::string &name) {
+        if (drain)
+            return Access::Disabled;
+        if (rootChange && (name == "@catalog" || (!name.starts_with("@") && name != "books" && name != "archive")))
+            return Access::Disabled;
+        if (name == "@catalog")
+            return !desired.managed ? Access::Disabled : !desired.catalog ? Access::Read : Access::Write;
+        if (name.empty() || name.starts_with("@") || name == "books" || name == "archive")
+            return Access::Write;
+        if (!desired.managed)
+            return Access::Disabled;
+        return std::min(desired.access(name), desired.writes ? Access::Write : Access::Read);
+    };
+    auto consoleAccess = [&](const std::string &name) {
+        if (drain || (rootChange && name != "demo"))
+            return Access::Disabled;
+        return name == "demo" ? Access::Write : desired.access(name);
+    };
+    auto affected = [&](auto &ch) {
+        auto level = restriction(ch.database);
+        return ch.open && (level == Access::Disabled || (level == Access::Read && !(ch.config & 2)));
+    };
+    auto staged = [](auto &ch) {
+        return ch.bindIndex || !ch.prefix.empty() || ch.edit.active() || ch.poisoned;
+    };
+    if (_query)
+    {
+        for (auto &ch : _query->_channels)
+        {
+            if (!affected(ch))
+                continue;
+            ++out.connections;
+            out.receipts += ch.unconfirmed || ch.status.outcome == 4 || ch.query.execution().uncertain;
+            out.transactions += ch.query.transaction();
+            out.dirty += ch.dirty();
+            out.uploads += staged(ch);
+        }
+    }
+    if (_console)
+    {
+        auto &c = *_console;
+        if (c._db && consoleAccess(c._database) != Access::Write)
+        {
+            ++out.connections;
+            out.transactions += !sqlite3_get_autocommit(c._db);
+        }
+        for (auto &item : c._objects)
+            if (item && consoleAccess(item->database) != Access::Write)
+                for (const auto &[index, edit] : item->edits)
+                    out.dirty += !edit.pending.empty();
+    }
+    if (out.receipts)
+    {
+        out.state = "unresolved";
+        return;
+    }
+    if (out.destructive() || !job.confirmation.empty())
+    {
+        auto confirmed = job;
+        confirmed.id = _preview.id;
+        if (job.confirmation.empty() || confirmed != _preview || _activity != _previewActivity ||
+            Clock::now() >= _previewExpires)
+        {
+            out.state = "conflict";
+            if (!out.destructive())
+                return;
+            uint64_t token{};
+            sqlite3_randomness(sizeof(token), &token);
+            out.confirmation = std::to_string(token);
+            _preview = job;
+            _preview.confirmation = out.confirmation;
+            _previewActivity = _activity;
+            _previewExpires = Clock::now() + std::chrono::seconds(30);
+            return;
+        }
+    }
+    if (!job.name.empty() && old.identity(job.name) != job.identity)
+        return;
+    auto result = _store.persist(next);
+    if (result != SqlStore::Result::Saved)
+    {
+        _store.damaged = result == SqlStore::Result::Uncertain;
+        out.state = _store.damaged ? "uncertain" : "failed";
+        return;
+    }
+    _store.saved = next;
+    _store.restart = restart;
+    _store.blocked = drain;
+    if (rootChange)
+    {
+        desired.managed = desired.writes = desired.catalog = false;
+        if (_console)
+            _console->_catalogPaused = true;
+    }
+    if (_query)
+    {
+        auto &q = *_query;
+        q.configure({desired.managed, desired.catalog, desired.writes});
+        q._cleanMinutes = desired.idle;
+        q._uploadMinutes = desired.upload;
+        q._limits.rows = desired.rows;
+        q._limits.columns = desired.columns;
+        for (auto &ch : q._channels)
+        {
+            if (!ch.open)
+                continue;
+            auto limits = q._limits;
+            if (!ch.binaryEnabled)
+            {
+                limits.rows = std::min(limits.rows, QueryLimits{}.rows);
+                limits.columns = std::min(limits.columns, QueryLimits{}.columns);
+            }
+            ch.query.setLimits(limits);
+            ch.status.idleMinutes = staged(ch) || ch.query.transaction() ? desired.upload : desired.idle;
+            if (!affected(ch))
+                continue;
+            if (restriction(ch.database) == Access::Disabled || staged(ch) || ch.dirty() || ch.query.transaction())
+            {
+                if (ch.query.rollbackForAdministration() != SQLITE_OK)
+                    _store.damaged = true;
+                ch.clear();
+                ch.open = false;
+                ch.expired = true;
+                ch.expiry = Clock::time_point::max();
+                ch.row.clear();
+                ch.temporary.clear();
+                ch.status = {};
+                ch.status.header = ch.request;
+                ch.status.header.flags = 3;
+                ch.status.header.error = static_cast<uint8_t>(QueryProtocol::Error::Stale);
+            }
+            else
+            {
+                ch.config |= 2;
+                ch.status.config = ch.config;
+                ch.query.restrictWrites();
+            }
+        }
+    }
+    if (_console)
+    {
+        auto &c = *_console;
+        for (auto &item : c._objects)
+        {
+            if (!item)
+                continue;
+            auto level = consoleAccess(item->database);
+            if (level == Access::Disabled)
+                item.reset();
+            else if (level == Access::Read)
+            {
+                item->sources.clear();
+                for (auto &[index, edit] : item->edits)
+                    edit.pending.clear();
+            }
+        }
+        auto level = consoleAccess(c._database);
+        if (level != Access::Write)
+        {
+            c._restricted = true;
+            if (c._db && (level == Access::Disabled || !sqlite3_get_autocommit(c._db)))
+            {
+                sqlite3_progress_handler(c._db, 0, nullptr, nullptr);
+                sqlite3_set_authorizer(c._db, nullptr, nullptr);
+                if (!sqlite3_get_autocommit(c._db) && sqlite3_exec(c._db, "ROLLBACK", nullptr, nullptr, nullptr) != SQLITE_OK)
+                    _store.damaged = true;
+                if (sqlite3_close_v2(c._db) != SQLITE_OK)
+                    _store.damaged = true;
+                c._db = nullptr;
+                c._database.clear();
+            }
+        }
+    }
+    desired.enabled = old.enabled;
+    desired.root = old.root;
+    _store.active = std::move(desired);
+    _preview = {};
+    out.state = _store.damaged ? "uncertain" : restart ? "restart" : "complete";
+}

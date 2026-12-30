@@ -2,8 +2,15 @@
 
 #include "sioDatabase.h"
 #include "debug.h"
+#include "fnConfig.h"
 #include <cstdlib>
 #include <filesystem>
+
+namespace
+{
+// The bus shutdown hook runs at exit, after function-local statics are destroyed.
+std::unique_ptr<sioDatabase> database;
+}
 
 void sioDatabase::registerConfigured()
 {
@@ -12,13 +19,15 @@ void sioDatabase::registerConfigured()
     const char *writes = std::getenv("FUJINET_CONSOLE_WRITES");
     if (writes && *writes && (!books || !*books))
         Debug_println("Database writes disabled: console database missing");
-    if ((!demo || !*demo) && !DatabaseService::queryEnabled(books))
-        return;
-    if (SYSTEM_BUS.hasDevice(FUJI_DEVICEID::DATABASE))
+    SqlStore store;
+    store.load(Config.get_general_config_path(), Config.get_general_SD_path());
+    auto root = store.active.root;
+    auto enabled = store.active.enabled;
+    if (database || SYSTEM_BUS.hasDevice(FUJI_DEVICEID::DATABASE))
         return;
 
     std::unique_ptr<ConsoleSession> session;
-    if (books && *books)
+    if (enabled && books && *books)
     {
         std::filesystem::path path(books);
         auto access = ConsoleSession::Access::ReadOnly;
@@ -27,12 +36,16 @@ void sioDatabase::registerConfigured()
             access = ConsoleSession::Access::Disposable;
         else if (writes && *writes)
             Debug_println("Database writes disabled: check mode and disposable database path");
-        session = std::make_unique<ConsoleSession>(books, access, std::getenv("FUJINET_CONSOLE_ROOT"));
+        session = std::make_unique<ConsoleSession>(books, access, root.c_str());
     }
-    static sioDatabase database(demo, std::move(session));
-    database._service.configureQuery(books, std::getenv("FUJINET_CONSOLE_ROOT"));
-    SYSTEM_BUS.addDevice(&database, FUJI_DEVICEID::DATABASE);
-    database._service.registerMonitor();
+    database = std::make_unique<sioDatabase>(enabled ? demo : nullptr, std::move(session));
+    database->_service.configureStore(std::move(store));
+    if (enabled)
+    {
+        database->_service.configureQuery(books, root.c_str());
+        SYSTEM_BUS.addDevice(database.get(), FUJI_DEVICEID::DATABASE);
+    }
+    database->_service.registerMonitor();
 }
 
 void sioDatabase::sio_process(const FujiSIOPacket &packet)

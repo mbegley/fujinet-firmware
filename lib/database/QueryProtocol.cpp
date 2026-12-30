@@ -346,7 +346,10 @@ QueryProtocol::Error QueryProtocol::open(Channel &channel, std::string_view name
         auto file = _catalog.lookup(canonical);
         if (file.empty())
             return Error::Missing;
-        if (!_permissions.writable)
+        auto policy = _policy ? _policy->access(canonical) : SqlSettings::Access::Write;
+        if (policy == SqlSettings::Access::Disabled)
+            return Error::Permission;
+        if (!_permissions.writable || policy == SqlSettings::Access::Read)
             channel.config |= 2;
         auto access = channel.config & 2 ? ReadQuery::Access::ReadOnly : ReadQuery::Access::Disposable;
         if (channel.query.open(file.string(), access) != SQLITE_OK)
@@ -371,6 +374,9 @@ QueryProtocol::Error QueryProtocol::perform(Channel &channel, size_t budget)
 {
     std::string_view body(reinterpret_cast<const char *>(channel.last.data()+sizeof(Header)), channel.request.size);
     auto op = channel.request.operation;
+    if (_policy && op != Operation::Close && op != Operation::Meta &&
+        _policy->rules.contains(channel.database) && _policy->access(channel.database) == SqlSettings::Access::Disabled)
+        return Error::Permission;
     if (channel.rawRow && op != Operation::Meta && op != Operation::Seek &&
         op != Operation::Finish && op != Operation::Abandon && op != Operation::Close)
         return Error::Busy;
@@ -1282,6 +1288,8 @@ QueryProtocol::Error QueryProtocol::editCommand(Channel &channel, std::string_vi
     bool value = op == Operation::ValuePart || op == Operation::Value;
     auto result = channel.query.result();
     bool stream = op == Operation::StreamWrite;
+    if (_policy && _policy->revision && (channel.config & 2) && (op == Operation::Edit || stream || op == Operation::Finish))
+        return Error::Permission;
     if (!channel.editing || (stream && !channel.streamEnabled) || channel.database.starts_with("@"))
     {
         if (channel.upload == Operation::List)

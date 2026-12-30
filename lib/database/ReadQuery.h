@@ -54,6 +54,8 @@ public:
     void restoreExecution(const Execution &previous) { _execution = previous; }
     const Execution &execution() const { return _execution; }
     void close();
+    int rollbackForAdministration();
+    void restrictWrites() { _access = Access::ReadOnly; }
     enum class Spelling { Compact, SourceMask, ParameterMask };
     static std::string normalizeSql(std::string_view input, Spelling spelling = Spelling::Compact);
     void setLimits(QueryLimits limits) { _limits = limits; }

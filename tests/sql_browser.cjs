@@ -20,11 +20,12 @@ const assert = require('node:assert/strict');
     await page.waitForFunction(() => /running|disabled in|No service/.test(document.querySelector('#sql-databases [role=status]').textContent));
     assert(await page.locator('#sql-warning').isVisible());
     if (mode === 'on') {
+      await panel.locator('#sql-admin select').waitFor();
       assert.equal(await panel.locator('tbody tr').count(),2);
       assert((await panel.innerText()).includes('orchard'));
     } else assert((await panel.innerText()).includes('disabled in'));
     if (process.env.SQL_SCREENSHOTS) await panel.screenshot({path:mode+'.png'});
-    await panel.getByRole('button').click();
+    await panel.getByRole('button', {name: 'Refresh status'}).click();
     await page.waitForFunction(() => !document.querySelector('#sql-databases button').disabled);
     if (mode === 'on') {
       const password = require('node:crypto').randomBytes(10).toString('hex');
@@ -39,6 +40,20 @@ const assert = require('node:assert/strict');
       await panel.waitFor();
       await panel.locator('tbody tr').first().waitFor();
       assert(await page.locator('#sql-warning').isHidden());
+      const policies = panel.locator('#sql-admin select');
+      await policies.selectOption('read');
+      await panel.getByRole('button', {name: 'Apply policy'}).click();
+      await page.waitForFunction(() => document.querySelector('#sql-message').textContent.includes('complete'));
+      await panel.getByText('Saved settings · revision 1').waitFor();
+      assert.equal(await policies.inputValue(), 'read');
+      await panel.locator('input[type=number]').first().fill('123');
+      await panel.getByRole('button', {name: 'Save settings'}).click();
+      await panel.getByText('Saved settings · revision 2').waitFor();
+      await page.reload();
+      if (!await page.locator('#experimental').isChecked())
+        await page.locator('#experimental').evaluate(el => el.click());
+      await panel.getByText('Saved settings · revision 2').waitFor();
+      assert.equal(await panel.locator('input[type=number]').first().inputValue(), '123');
       await page.locator('#password_current').fill(password);
       page.once('dialog', dialog => dialog.accept());
       await page.locator('#password-remove').click();

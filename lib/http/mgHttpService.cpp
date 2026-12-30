@@ -1605,6 +1605,25 @@ int fnHttpService::api_handler(struct mg_connection *c, struct mg_http_message *
 
     const string uri(hm->uri.buf, hm->uri.len);
     const bool sql = fnHttpApi::is_sql(uri);
+#ifdef FN_ENABLE_DATABASE
+    if (sql && m == fnHttpApi::method::POST && (uri == "/api/v1/sql/admin" || uri == "/api/v1/sql/admin/"))
+    {
+        auto header = [hm](const char *key) -> string {
+            auto *value = mg_http_get_header(hm, key);
+            return value ? string(value->buf, value->len) : string{};
+        };
+        auto host = header("Host");
+        int error = host.empty() || header("Origin") != "http://" + host ||
+            header("X-FujiNet-SQL") != "1" ? 403 :
+            header("Content-Type") != "application/json" ? 415 : body_len > 2048 || !body ? 400 : 0;
+        if (error)
+        {
+            mg_http_reply(c, error, "Content-Type: application/json\r\nCache-Control: no-store\r\n",
+                          "%s", "{\"error\":\"invalid administration request\"}");
+            return -1;
+        }
+    }
+#endif
     fnHttpApi::response r = fnHttpApi::handle(uri, m, body, sql ? hm->body.len : body_len, hm->query.len != 0);
     mg_http_reply(c, r.status,
                   sql ? "Content-Type: application/json\r\nCache-Control: no-store\r\n" :

@@ -53,6 +53,7 @@ public:
     void close();
     void shutdown();
     void registerMonitor();
+    void configureStore(SqlStore store);
     std::weak_ptr<DatabaseMonitor> monitor() const { return _monitor; }
 
 private:
@@ -84,6 +85,13 @@ private:
     const std::shared_ptr<DatabaseMonitor> _monitor = std::make_shared<DatabaseMonitor>();
     std::mutex &_mutex = _monitor->mutex;
     std::condition_variable &_changed = _monitor->changed;
+    SqlStore _store;
+    bool _changing = false, _blocked = false;
+    uint64_t _activity = 0, _previewActivity = 0;
+    SqlChange _preview;
+    Clock::time_point _previewExpires{};
+    void administer(const SqlChange &job, SqlOutcome &out);
+    void attachPolicy(DatabaseCatalog &catalog);
     bool _invalidLimits = false;
     DatabaseMonitor::Snapshot describe();
     Clock::time_point _expires{};
