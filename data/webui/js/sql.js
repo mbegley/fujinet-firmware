@@ -3,7 +3,8 @@
   if (!panel) return;
 
   const status = panel.querySelector('[role=status]');
-  const refresh = panel.querySelector('button');
+  const manage = panel.querySelector('.settings-footer button');
+  let loading = false;
   const details = panel.querySelector('dl');
   const table = panel.querySelector('table');
   const rows = table.querySelector('tbody');
@@ -33,6 +34,7 @@
   }
 
   function render(data) {
+    if (manage) manage.hidden = !data.compiled;
     if (data.state !== 'running') {
       status.textContent = {
         disabled: 'SQL support is disabled in this firmware build.',
@@ -43,7 +45,10 @@
       return;
     }
 
-    status.textContent = 'Service running. ' + catalog[data.catalog];
+    status.textContent = data.blocked ? 'Paused until restart' : data.query ? 'Yes' : 'No';
+    if (data.restart && !data.blocked) status.textContent += ' · restart needed';
+    if (!admin) return;
+    status.textContent = 'Service running. ' + catalog[data.catalog] + ' Q: ' + status.textContent;
     field('Q: service', data.query ? 'Enabled' : data.invalidLimits ? 'Disabled by invalid result limits' : 'Disabled');
     if (data.query) {
       field('Result limits', data.maxRows + ' rows × ' + data.maxColumns + ' columns');
@@ -56,18 +61,67 @@
     field('SQL Manager', !data.console ? 'Disabled' : data.consoleWrites ? 'Disposable writes' : 'Read only');
     field('Console catalog', data.consoleCatalog ? 'Configured' : 'Disabled');
 
+    field('Remote SQL', 'Disabled · not implemented');
+  }
+
+  function list(data, config) {
+    const partial = ['invalid', 'missing', 'incomplete'].includes(data.catalog);
+    table.caption.textContent = data.databases.length + ' listed' + (partial ? ' · incomplete catalog' : ' databases');
+    table.hidden = false;
     for (const db of data.databases) {
       const tr = rows.insertRow();
-      for (const value of [db.name, db.kind, access[db.access]]) {
+      const name = tr.insertCell();
+      name.textContent = db.name;
+      if (db.kind !== 'managed') element(name, 'small', admin ? (db.kind === 'legacy' ? 'Legacy demo' : 'Configured alias') : ' · alias');
+      const level = {'fixed-read': 'RO', 'read-only': 'RO', 'confirmed-write': 'R/W',
+        'console-only': data.consoleWrites && db.policy !== 'read' ? 'R/W' : 'RO'};
+      const mode = data.blocked ? 'Paused' : (level[db.access] || access[db.access]);
+      for (const value of [db.bytes == null ? '—' : db.bytes.toLocaleString(), mode, db.tables ?? '—']) {
         tr.insertCell().textContent = value;
       }
-    }
-    table.hidden = !rows.rows.length;
-    if (data.catalog === 'ready' && !data.databases.some(db => db.kind === 'managed')) {
-      status.textContent += ' No eligible managed databases.';
+      if (!config) continue;
+      const cell = tr.insertCell();
+      const policy = config.policies.find(entry => entry.name === db.name);
+      if (!policy) {
+        cell.textContent = 'Configured at startup';
+        continue;
+      }
+      const locked = config.restart || config.damaged || !policy.identity;
+      const select = element(cell, 'select');
+      select.setAttribute('aria-label', db.name + ' local policy');
+      for (const [value, label] of [['disabled','Disabled'], ['read','Read only'], ['write','Read/write']]) {
+        element(select, 'option', label).value = value;
+      }
+      select.value = policy.access;
+      select.disabled = locked;
+      const apply = element(cell, 'button', 'Apply policy');
+      apply.disabled = locked;
+      apply.onclick = () => submit({...policy, revision: config.saved.revision, access: select.value},
+        db.name + ' → ' + select.selectedOptions[0].text);
+      const target = {name: db.name, identity: policy.identity, revision: config.saved.revision};
+      const rename = element(cell, 'button', 'Rename');
+      const drop = element(cell, 'button', 'Drop');
+      rename.disabled = drop.disabled = locked || !config.lifecycle;
+      rename.onclick = () => {
+        const destination = prompt('New name for ' + db.name);
+        if (destination && destination !== db.name && validName(destination)) {
+          submit({...target, action: 'rename', destination}, 'Rename ' + db.name + ' to ' + destination);
+        }
+      };
+      drop.onclick = () => {
+        const typed = prompt('Permanently delete ' + db.name + ' and all its data? Type ' + db.name + ' to confirm.');
+        if (typed === db.name) submit({...target, action: 'drop', confirmDrop: typed}, 'Drop ' + typed);
+      };
     }
   }
 
+  function validName(name) {
+    if (/^[a-z][a-z0-9_]{0,15}$/.test(name) && !['demo','books','archive'].includes(name)) return true;
+    message.textContent = 'Use 1–16 lowercase letters, digits or underscores, starting with a letter. Choose a non-reserved name.';
+    return false;
+  }
+
+  const actions = document.getElementById('sql-actions');
   const admin = document.getElementById('sql-admin');
   const message = document.getElementById('sql-message');
   const endpoint = '/api/v1/sql/admin';
@@ -98,9 +152,9 @@
   async function submit(change, scope, confirmation = '') {
     const id = Array.from(crypto.getRandomValues(new Uint8Array(12)), n => n.toString(16).padStart(2, '0')).join('');
     message.textContent = 'Checking changes…';
-    admin.querySelectorAll('button').forEach(button => { button.disabled = true; });
+    panel.querySelectorAll('button').forEach(button => { button.disabled = true; });
     try {
-      const response = await fetch(endpoint, {
+      const response = await fetch(change.action ? '/api/v1/sql/catalog' : endpoint, {
         method: 'POST', mode: 'same-origin', cache: 'no-store',
         headers: {'Content-Type': 'application/json', 'X-FujiNet-SQL': '1'},
         body: JSON.stringify({...change, id, confirmation})
@@ -110,9 +164,12 @@
       const op = data.operations.find(item => item.id === id);
       const counts = op.connections + ' connections, ' + op.dirty + ' dirty results, ' +
         op.transactions + ' transactions, ' + op.uploads + ' uploads, ' + op.receipts + ' unresolved outcomes.';
-      message.textContent = scope + ' — ' + op.state + '. ' + counts;
+      const detail = {unavailable: 'Check the name, capacity and file identity', stale: 'Refresh and try again',
+        uncertain: 'Stop and inspect the catalog before restarting', unresolved: 'Confirm the previous application operation first'};
+      message.textContent = scope + ' — ' + (detail[op.state] || op.state) + '. ' + counts +
+        (op.discarded ? ' Affected sessions were closed and unsaved work was discarded.' : '');
       if (op.state === 'conflict' && op.confirmation && !confirmation &&
-          confirm(scope + '\n' + counts + '\nDiscard affected unsaved changes and roll back transactions? This cannot be undone.')) {
+          confirm(scope + '\n' + counts + '\nClose affected sessions, discard unsaved changes and roll back transactions? This cannot be undone.')) {
         return submit(change, scope, op.confirmation);
       }
       await load();
@@ -129,6 +186,19 @@
     }
     if (data.restart) element(admin, 'p', 'Restart required. ' + (data.blocked ? 'Application access paused.' : ''));
     if (data.overrides.length) element(admin, 'p', 'Startup environment: ' + data.overrides.join(', '));
+    element(actions, 'p', 'Size is the main file only. Counts exclude internal tables and are unavailable for databases with virtual tables. Locked and WAL files may be omitted. R/W requires a permitted writable open.');
+    const create = element(actions, 'form');
+    const input = element(element(create, 'label', 'New database '), 'input');
+    input.maxLength = 16;
+    input.required = true;
+    const add = element(create, 'button', 'Create Database');
+    input.disabled = add.disabled = !data.lifecycle;
+    create.onsubmit = event => {
+      event.preventDefault();
+      if (validName(input.value)) submit({action:'create', destination:input.value, revision:data.saved.revision}, 'Create ' + input.value);
+    };
+    if (!data.lifecycle) element(actions, 'p', 'Creation requires an enabled service and an available private directory outside SD and web storage.');
+    element(actions, 'button', 'Import Data · coming later').disabled = true;
     const form = element(admin, 'form');
     const box = element(form, 'fieldset');
     box.disabled = data.restart;
@@ -136,6 +206,25 @@
     element(box, 'p', 'Service and directory changes require a restart. Use an existing owner-only directory outside SD and web files.');
     const inputs = {};
     for (const [key, label] of Object.entries(labels)) {
+      if (key === 'enabled') {
+        const row = element(box, 'div', label);
+        row.className = 'switch';
+        const group = element(row, 'div');
+        group.className = 'radio-container';
+        for (const option of ['Yes', 'No']) {
+          const radio = element(group, 'input');
+          radio.type = 'radio';
+          radio.id = 'service-' + option;
+          radio.name = 'enabled';
+          radio.checked = data.saved.enabled === (option === 'Yes');
+          const text = element(group, 'label', option);
+          text.className = 'r-yes-no';
+          text.htmlFor = radio.id;
+          if (option === 'Yes') inputs.enabled = radio;
+        }
+        element(row, 'small', 'Effective: ' + (data.effective.enabled ? 'Yes' : 'No'));
+        continue;
+      }
       const row = element(box, 'label', label);
       const input = inputs[key] = element(row, 'input');
       const value = data.saved[key];
@@ -159,36 +248,24 @@
       const change = {revision: data.saved.revision};
       const summary = [];
       for (const [key, input] of Object.entries(inputs)) {
-        change[key] = input.type === 'checkbox' ? input.checked : input.type === 'number' ? input.valueAsNumber : input.value;
+        change[key] = ['radio','checkbox'].includes(input.type) ? input.checked : input.type === 'number' ? input.valueAsNumber : input.value;
         if (change[key] !== data.saved[key]) summary.push(labels[key] + ' → ' + change[key]);
       }
       if (summary.length) submit(change, 'Entire SQL service · ' + summary.join(', '));
     };
-    for (const policy of data.policies) {
-      const group = element(admin, 'fieldset');
-      group.disabled = data.restart || !policy.identity;
-      element(group, 'legend', policy.name);
-      const select = element(element(group, 'label', 'Local policy'), 'select');
-      for (const [value, label] of [['disabled','Disabled'], ['read','Read only'], ['write','Read/write']]) {
-        element(select, 'option', label).value = value;
-      }
-      select.value = policy.access;
-      element(group, 'button', 'Apply policy').onclick = () => submit({
-        ...policy, access: select.value, revision: data.saved.revision
-      }, policy.name + ' → ' + select.selectedOptions[0].text);
-    }
     if (data.operations.length) {
       const recent = element(admin, 'details');
       element(recent, 'summary', 'Recent operations');
-      for (const op of data.operations) element(recent, 'p', op.id + ' · ' + op.state);
+      for (const op of data.operations) element(recent, 'p', op.id + ' · ' + op.state + (op.discarded ? ' · affected work discarded' : ''));
     }
   }
 
   async function load() {
-    if (refresh.disabled || !toggle.checked) return;
-    refresh.disabled = true;
-    admin.replaceChildren();
-    details.replaceChildren();
+    if (loading || (toggle && !toggle.checked)) return;
+    loading = true;
+    admin?.replaceChildren();
+    actions?.replaceChildren();
+    details?.replaceChildren();
     rows.replaceChildren();
     table.hidden = true;
     status.textContent = 'Checking database service…';
@@ -205,7 +282,13 @@
         const data = await response.json();
         if (data.state !== 'busy' || attempt === 3) {
           render(data);
-          if (data.compiled && ['running', 'unconfigured'].includes(data.state)) controls(await settings());
+          let config;
+          if (admin && data.compiled && ['running', 'unconfigured'].includes(data.state)) {
+            config = await settings();
+            if (data.revision !== undefined && config.saved.revision !== data.revision) throw new Error();
+            controls(config);
+          }
+          if (data.state === 'running') list(data, config);
           return;
         }
         await new Promise(resolve => setTimeout(resolve, 200));
@@ -213,11 +296,13 @@
     } catch {
       status.textContent = 'Could not read database status. Refresh to try again.';
     } finally {
-      refresh.disabled = false;
+      loading = false;
     }
   }
 
-  refresh.addEventListener('click', load);
-  toggle.addEventListener('change', load);
-  window.addEventListener('load', load);
+  toggle?.addEventListener('change', load);
+  window.addEventListener('pageshow', event => {
+    if (event.persisted && admin) location.reload();
+    else load();
+  });
 })();

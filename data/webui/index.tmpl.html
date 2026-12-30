@@ -1824,27 +1824,45 @@
 				</script>
 			</div>
 			{% if tweaks.fujinet_pc and components.sql_databases %}
-			<section class="module" id="sql-databases" data-experimental aria-labelledby="sql-title">
-				<header class="module-header" id="sql-title">SQL Databases</header>
-				<div class="sql-content">
-					<p id="sql-warning" hidden><strong>Open access.</strong> Anyone who can reach this device can view and change SQL settings and permissions when SQL support is installed. Set a Device Password in the experimental settings.</p>
-					<p role="status">Enable experimental features to view status.</p>
-					<dl></dl>
-					<table hidden>
-						<caption>Configured local access</caption>
-						<thead><tr><th scope="col">Database</th><th scope="col">Source</th><th scope="col">Application policy</th></tr></thead>
-						<tbody></tbody>
-					</table>
-					<p>Local grants remain subject to confirmed opens. Remote SQL is disabled. Locked or WAL files may be omitted.</p>
-					<button type="button">Refresh status</button>
-					<p id="sql-message" aria-live="polite"></p>
-					<div id="sql-admin"></div>
+			<div class="module" id="sql-databases" data-experimental aria-label="SQL Databases">
+				<div class="settings">
+					<div class="settings-header">SQL <span class="logowob"></span> Databases</div>
+					<div class="settings-left">
+						<div class="svgicon">
+							<svg width="90%" height="90%" viewBox="0 0 64 64"
+								 xmlns="http://www.w3.org/2000/svg" aria-hidden="true">
+								<path d="M10 14v36a22 8 0 0 0 44 0V14z"
+									  fill="#f3a933" stroke="#000"
+									  stroke-width="3" stroke-linejoin="round"/>
+								<path d="M10 26a22 8 0 0 0 44 0M10 38a22 8 0 0 0 44 0"
+									  fill="none" stroke="#000" stroke-width="3"/>
+								<ellipse cx="32" cy="14" rx="22" ry="8"
+										 fill="#ffcd60" stroke="#000" stroke-width="3"/>
+							</svg>
+						</div>
+					</div>
+					<div class="settings-content settings-45-55">
+						<div class="set">
+							<div class="settings-label">Q: service enabled</div>
+							<div class="settings-value" role="status">Checking…</div>
+						</div>
+						<div class="settings-text">
+							<table hidden>
+							<caption>Listed databases</caption>
+							<thead><tr><th scope="col">Database</th><th scope="col">Size (bytes)</th><th scope="col">Access</th><th scope="col">Tables</th></tr></thead>
+							<tbody></tbody>
+							</table>
+							<p>Store structured data that applications can access using SQL queries.</p>
+							<p id="sql-warning" hidden>Open access. Set a Device Password to protect SQL administration.</p>
+						</div>
+					</div>
+					<div class="settings-footer">
+						<div class="save-button"><button type="button" hidden onclick="location.href='/sql-admin'">Manage</button></div>
+					</div>
 				</div>
-				<script>
-					document.getElementById('sql-warning').hidden = '<%FN_PASSWORD_SET%>' === '1';
-				</script>
-				<script defer src="{{ paths.js_path }}/sql.js"></script>
-			</section>
+				<script>document.getElementById('sql-warning').hidden = '<%FN_PASSWORD_SET%>' === '1';</script>
+			<script defer src="{{ paths.js_path }}/sql.js"></script>
+			</div>
 			{% endif %}
 			{% if components.boot_settings %}
 			<div class="module" {% if components.boot_settings == "experimental" %}data-experimental{% endif %}>

@@ -46,6 +46,7 @@ struct request
     const char *body = nullptr;
     size_t body_len = 0;
     bool has_query = false;
+    bool catalog = false;
 };
 
 using handler_fn = fnHttpApi::response (*)(const request &);
@@ -594,7 +595,7 @@ void settingsJson(cJSON *object, const SqlSettings &s)
     cJSON_AddStringToObject(object, "root", s.root.c_str());
 }
 
-std::optional<SqlChange> parseChange(const request &r)
+std::optional<SqlChange> parseChange(const request &r, bool catalog)
 {
     if (!r.body || !r.body_len || r.body_len > 2048)
         return {};
@@ -635,7 +636,22 @@ std::optional<SqlChange> parseChange(const request &r)
         job.id.find_first_not_of("0123456789abcdef-") != job.id.npos ||
         !number("revision", s.revision) || !text("confirmation", job.confirmation, 32))
         return {};
-    if (cJSON_GetObjectItemCaseSensitive(json.get(), "name"))
+    if (catalog)
+    {
+        if (!text("action", job.action, 8) ||
+            (job.action != "create" && job.action != "rename" && job.action != "drop"))
+            return {};
+        if (job.action != "create" && (!text("name", job.name, 16) || !DatabaseCatalog::valid(job.name) ||
+            !text("identity", job.identity, 128) || job.identity.empty()))
+            return {};
+        if (job.action != "drop" && (!text("destination", job.destination, 16) ||
+            !DatabaseCatalog::valid(job.destination) || job.destination == job.name))
+            return {};
+        std::string drop;
+        if (job.action == "drop" && (!text("confirmDrop", drop, 16) || drop != job.name))
+            return {};
+    }
+    else if (cJSON_GetObjectItemCaseSensitive(json.get(), "name"))
     {
         std::string level;
         if (!text("name", job.name, 64) || !DatabaseCatalog::valid(job.name) ||
@@ -665,7 +681,7 @@ fnHttpApi::response h_sql_admin(const request &r)
         return json_error("unexpected request data", 400);
     if (r.m == fnHttpApi::method::POST)
     {
-        auto job = parseChange(r);
+        auto job = parseChange(r, r.catalog);
         if (!job)
             return json_error("invalid SQL settings", 400);
         int status = DatabaseMonitor::enqueue(*job);
@@ -684,6 +700,7 @@ fnHttpApi::response h_sql_admin(const request &r)
     cJSON_AddBoolToObject(root, "restart", info.store.restart);
     cJSON_AddBoolToObject(root, "blocked", info.store.blocked);
     cJSON_AddBoolToObject(root, "damaged", info.store.damaged);
+    cJSON_AddBoolToObject(root, "lifecycle", info.lifecycle);
     auto *sources = cJSON_AddArrayToObject(root, "overrides");
     for (const auto &source : info.store.sources)
         cJSON_AddItemToArray(sources, cJSON_CreateString(source.c_str()));
@@ -704,6 +721,7 @@ fnHttpApi::response h_sql_admin(const request &r)
         cJSON_AddStringToObject(item, "id", op.id.c_str());
         cJSON_AddStringToObject(item, "state", op.state.c_str());
         cJSON_AddStringToObject(item, "confirmation", op.confirmation.c_str());
+        cJSON_AddBoolToObject(item, "discarded", op.discarded);
         cJSON_AddNumberToObject(item, "connections", op.connections);
         cJSON_AddNumberToObject(item, "dirty", op.dirty);
         cJSON_AddNumberToObject(item, "transactions", op.transactions);
@@ -764,10 +782,24 @@ fnHttpApi::response h_sql(const request &r)
     }
     cJSON_AddStringToObject(root, "catalog", catalog);
     auto *entries = cJSON_AddArrayToObject(root, "databases");
-    auto add = [entries](const char *name, const char *kind, const char *access) {
+    cJSON_AddNumberToObject(root, "revision", info.store.saved.revision);
+    cJSON_AddBoolToObject(root, "restart", info.store.restart);
+    cJSON_AddBoolToObject(root, "blocked", info.store.blocked);
+    auto add = [entries, &info](const char *name, const char *kind, const char *access) {
         auto *item = cJSON_CreateObject();
         cJSON_AddStringToObject(item, "name", name);
         cJSON_AddStringToObject(item, "kind", kind);
+        if (auto rule = info.entries.find(name); rule != info.entries.end())
+            cJSON_AddStringToObject(item, "policy", policyName(rule->second.access));
+        auto it = info.summaries.find(name);
+        if (it == info.summaries.end() || it->second.bytes < 0)
+            cJSON_AddNullToObject(item, "bytes");
+        else
+            cJSON_AddNumberToObject(item, "bytes", it->second.bytes);
+        if (it == info.summaries.end() || it->second.tables < 0)
+            cJSON_AddNullToObject(item, "tables");
+        else
+            cJSON_AddNumberToObject(item, "tables", it->second.tables);
         cJSON_AddStringToObject(item, "access", access);
         cJSON_AddItemToArray(entries, item);
     };
@@ -781,7 +813,7 @@ fnHttpApi::response h_sql(const request &r)
     {
         const auto level = info.entries.at(name).access;
         add(name.c_str(), "managed", level == SqlSettings::Access::Disabled ? "disabled" :
-            !info.managed ? "console-only" : info.managedWrites && level == SqlSettings::Access::Write ?
+            !info.managed ? (info.consoleCatalog ? "console-only" : "disabled") : info.managedWrites && level == SqlSettings::Access::Write ?
             "confirmed-write" : "read-only");
     }
     return from_cjson(root);
@@ -791,6 +823,7 @@ fnHttpApi::response h_sql(const request &r)
 // Route table. Order only matters for readability; matching is by pattern.
 const route routes[] = {
 #ifdef FN_ENABLE_DATABASE
+    {FN_API_ROOT "/sql/catalog", M_POST, h_sql_admin},
     {FN_API_ROOT "/sql/admin", M_GET | M_POST, h_sql_admin},
 #endif
     {FN_API_ROOT "/sql",            M_GET,            h_sql},
@@ -881,6 +914,7 @@ fnHttpApi::response fnHttpApi::handle(const std::string &uri, method m, const ch
 
         request r;
         r.m = m;
+        r.catalog = path == FN_API_ROOT "/sql/catalog";
         r.body = body;
         r.body_len = body_len;
         r.has_query = has_query || uri.find('?') != string::npos;

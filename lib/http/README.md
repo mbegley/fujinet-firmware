@@ -30,7 +30,7 @@ The toggle only changes visibility. Use the executable and generated
 
 `GET /api/v1/sql` takes no query parameters or body. It follows the device
 password policy, including open access if no password is set. Use a trusted
-private network. Anyone with access can change local SQL settings and permissions,
+private network. Anyone with access can change SQL settings, rename or delete databases,
 and plain HTTP does not protect credentials in transit. SQL responses use
 `Cache-Control: no-store` and omit the wildcard origin header.
 
@@ -38,8 +38,9 @@ The JSON fields `compiled` and `state` distinguish disabled, unconfigured
 and running (200), busy (202, retry later) and stopped (503). A running
 service supplies local policy, effective limits if Q is enabled, catalog
 status and a list of logical names, sources and access modes. See the
-[database service](../database/README.md) for listing limits. There is no
-browser SQL, schema editor or WebUI database lifecycle endpoint.
+[database service](../database/README.md) for listing limits. The summary reports main file
+bytes and ordinary application table counts when known. Select Manage
+to open `/sql-admin` on enabled builds. No browser queries or imports.
 
 Database-enabled builds also expose `/api/v1/sql/admin`. GET returns the
 saved revision, effective configuration, environment override names, restart
@@ -67,3 +68,23 @@ passwords. Use only the Python launcher to run the browser checks.
 
 Run `python3 tests/sql_admin.py /path/to/on/dist` to exercise writes,
 restarts and refusal paths with disposable configs.
+
+`POST /api/v1/sql/catalog` uses the same session, headers, size limit,
+id, revision, confirmation and operation history as settings changes.
+
+| action | Other required fields |
+| --- | --- |
+| create | destination |
+| rename | name, identity, destination |
+| drop | name, identity, confirmDrop equal to name |
+
+Use the current managed identity from GET admin. Names use 1–16 lowercase
+ASCII letters, digits or underscores starting with a letter. The worker
+rechecks availability and permissions even when submission succeeds.
+Retained identical submissions return 200. Invalid input, origin, method,
+id collision, content type and queue saturation can return 400, 403, 405,
+409, 415 and 503 respectively. A changed target or revision requires a
+fresh review. Never automatically repeat a request after history eviction.
+Drop is permanent. See the database service notes before recovery.
+
+Run `python3 tests/sql_catalog.py /path/to/on/dist` for catalog checks.

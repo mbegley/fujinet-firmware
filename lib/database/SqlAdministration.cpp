@@ -19,23 +19,27 @@ void DatabaseService::attachPolicy(DatabaseCatalog &catalog)
     catalog.protectedName = [this](std::string_view name) {
         return _store.active.access(std::string(name)) != Access::Write;
     };
-    catalog.created = [this](std::string_view name) {
-        using Change = DatabaseCatalog::Change;
-        auto next = _store.saved;
-        if (!next.rules.contains(std::string(name)))
-            return Change::Complete;
-        auto identity = _store.active.identity(std::string(name));
-        next.rules[std::string(name)] = {identity, Access::Write};
-        ++next.revision;
-        if (identity.empty() || _store.persist(next) != SqlStore::Result::Saved)
+    using Change = DatabaseCatalog::Change;
+    catalog.lifecycle = [this](std::string_view name, bool creating) -> std::optional<Change> {
+        if (!_store.saved.rules.contains(std::string(name)))
+            return {};
+        SqlChange job;
+        job.settings.revision = _store.saved.revision;
+        job.action = creating ? "create" : "drop";
+        if (creating)
+            job.destination = name;
+        else
         {
-            _store.damaged = true;
-            return Change::Uncertain;
+            job.name = name;
+            job.identity = _store.active.identity(job.name);
         }
-        _store.saved = next;
-        _store.active.rules = next.rules;
-        _store.active.revision = next.revision;
-        return Change::Complete;
+        auto result = _store.lifecycle(job);
+        if (result == SqlStore::Result::Saved)
+            return Change::Complete;
+        if (result == SqlStore::Result::Failed)
+            return Change::Rejected;
+        _store.damaged = true;
+        return Change::Uncertain;
     };
 }
 
@@ -47,7 +51,34 @@ void DatabaseService::administer(const SqlChange &job, SqlOutcome &out)
     auto next = job.settings;
     next.rules = _store.saved.rules;
     const auto &old = _store.active;
-    if (!job.name.empty())
+    const bool lifecycle = !job.action.empty();
+    auto eligible = [&] {
+        auto fresh = describe();
+        if (!fresh.lifecycle)
+            return false;
+        auto &catalog = _query ? _query->catalog() : _console->catalog();
+        if (!job.name.empty())
+        {
+            auto entry = fresh.entries.find(job.name);
+            if (entry == fresh.entries.end() || job.identity.empty() || entry->second.identity != job.identity ||
+                !catalog.available(job.name, false))
+                return false;
+            auto rule = old.rules.find(job.name);
+            if (rule != old.rules.end() && rule->second.identity != job.identity)
+                return false;
+        }
+        return job.destination.empty() || catalog.available(job.destination, true, job.action == "rename");
+    };
+    if (lifecycle)
+    {
+        if (!eligible())
+        {
+            out.state = "unavailable";
+            return;
+        }
+        next = _store.saved;
+    }
+    else if (!job.name.empty())
     {
         auto fresh = describe();
         auto entry = fresh.entries.find(job.name);
@@ -68,6 +99,8 @@ void DatabaseService::administer(const SqlChange &job, SqlOutcome &out)
     bool drain = old.enabled && !desired.enabled;
     bool rootChange = old.enabled && desired.root != old.root;
     auto restriction = [&](const std::string &name) {
+        if (lifecycle)
+            return !job.name.empty() && name == job.name ? Access::Disabled : Access::Write;
         if (drain)
             return Access::Disabled;
         if (rootChange && (name == "@catalog" || (!name.starts_with("@") && name != "books" && name != "archive")))
@@ -81,6 +114,8 @@ void DatabaseService::administer(const SqlChange &job, SqlOutcome &out)
         return std::min(desired.access(name), desired.writes ? Access::Write : Access::Read);
     };
     auto consoleAccess = [&](const std::string &name) {
+        if (lifecycle)
+            return !job.name.empty() && name == job.name ? Access::Disabled : Access::Write;
         if (drain || (rootChange && name != "demo"))
             return Access::Disabled;
         return name == "demo" ? Access::Write : desired.access(name);
@@ -115,15 +150,20 @@ void DatabaseService::administer(const SqlChange &job, SqlOutcome &out)
         }
         for (auto &item : c._objects)
             if (item && consoleAccess(item->database) != Access::Write)
+            {
+                if (lifecycle)
+                    ++out.connections;
                 for (const auto &[index, edit] : item->edits)
                     out.dirty += !edit.pending.empty();
+            }
     }
     if (out.receipts)
     {
         out.state = "unresolved";
         return;
     }
-    if (out.destructive() || !job.confirmation.empty())
+    const bool conflict = out.destructive() || (lifecycle && out.connections);
+    if (conflict || !job.confirmation.empty())
     {
         auto confirmed = job;
         confirmed.id = _preview.id;
@@ -131,7 +171,7 @@ void DatabaseService::administer(const SqlChange &job, SqlOutcome &out)
             Clock::now() >= _previewExpires)
         {
             out.state = "conflict";
-            if (!out.destructive())
+            if (!conflict)
                 return;
             uint64_t token{};
             sqlite3_randomness(sizeof(token), &token);
@@ -145,21 +185,26 @@ void DatabaseService::administer(const SqlChange &job, SqlOutcome &out)
     }
     if (!job.name.empty() && old.identity(job.name) != job.identity)
         return;
-    auto result = _store.persist(next);
-    if (result != SqlStore::Result::Saved)
-    {
-        _store.damaged = result == SqlStore::Result::Uncertain;
-        out.state = _store.damaged ? "uncertain" : "failed";
+    if (lifecycle && !eligible())
         return;
-    }
-    _store.saved = next;
-    _store.restart = restart;
-    _store.blocked = drain;
-    if (rootChange)
+    if (!lifecycle)
     {
-        desired.managed = desired.writes = desired.catalog = false;
-        if (_console)
-            _console->_catalogPaused = true;
+        auto result = _store.persist(next);
+        if (result != SqlStore::Result::Saved)
+        {
+            _store.damaged = result == SqlStore::Result::Uncertain;
+            out.state = _store.damaged ? "uncertain" : "failed";
+            return;
+        }
+        _store.saved = next;
+        _store.restart = restart;
+        _store.blocked = drain;
+        if (rootChange)
+        {
+            desired.managed = desired.writes = desired.catalog = false;
+            if (_console)
+                _console->_catalogPaused = true;
+        }
     }
     if (_query)
     {
@@ -239,6 +284,16 @@ void DatabaseService::administer(const SqlChange &job, SqlOutcome &out)
                 c._database.clear();
             }
         }
+    }
+    if (lifecycle)
+    {
+        out.discarded = conflict;
+        _preview = {};
+        auto result = _store.damaged ? SqlStore::Result::Uncertain : _store.lifecycle(job);
+        if (result == SqlStore::Result::Uncertain)
+            _store.damaged = true;
+        out.state = _store.damaged ? "uncertain" : result == SqlStore::Result::Saved ? "complete" : "failed";
+        return;
     }
     desired.enabled = old.enabled;
     desired.root = old.root;

@@ -17,16 +17,38 @@ const assert = require('node:assert/strict');
     assert.equal(await panel.isVisible(),false);
     await page.locator('#experimental').evaluate(el => el.click());
     await panel.waitFor();
-    await page.waitForFunction(() => /running|disabled in|No service/.test(document.querySelector('#sql-databases [role=status]').textContent));
+    await page.waitForFunction(() => /Yes|disabled in|No service/.test(document.querySelector('#sql-databases [role=status]').textContent));
     assert(await page.locator('#sql-warning').isVisible());
     if (mode === 'on') {
-      await panel.locator('#sql-admin select').waitFor();
+      assert.equal(await panel.locator('.settings-header .logowob').count(), 1);
+      assert.equal(await panel.locator('.settings-left .svgicon svg').count(), 1);
+      assert.equal(await panel.locator('thead th').count(), 4);
+      assert.equal(await panel.locator('input').count(), 0);
       assert.equal(await panel.locator('tbody tr').count(),2);
       assert((await panel.innerText()).includes('orchard'));
-    } else assert((await panel.innerText()).includes('disabled in'));
-    if (process.env.SQL_SCREENSHOTS) await panel.screenshot({path:mode+'.png'});
-    await panel.getByRole('button', {name: 'Refresh status'}).click();
-    await page.waitForFunction(() => !document.querySelector('#sql-databases button').disabled);
+    } else if (mode === 'off') {
+      assert((await panel.innerText()).includes('disabled in'));
+      assert(await panel.getByText('Manage').isHidden());
+    }
+    async function capture(name, home=false) {
+      if (!process.env.SQL_SCREENSHOTS) return;
+      if (home) await panel.evaluate(node => node.scrollIntoView({block:'center'}));
+      await page.screenshot({path:name+'.png', fullPage:!home});
+    }
+    await capture(mode+'-home',true);
+    await page.setViewportSize({width:390,height:844});
+    await capture(mode+'-narrow',true);
+    if (mode !== 'off') {
+      await panel.getByRole('button', {name:'Manage'}).click();
+      await page.waitForURL(url+'sql-admin');
+      await panel.getByText('Saved settings · revision 0').waitFor();
+      assert.equal(await panel.locator('.radio-container .r-yes-no').count(),2);
+      assert(await panel.getByText('Import Data', {exact:false}).isDisabled());
+      await capture(mode+'-admin-mobile');
+      await page.setViewportSize({width:1200,height:900});
+      await capture(mode+'-admin');
+      if (mode === 'empty') assert(await panel.getByText('Create Database').isDisabled());
+    }
     if (mode === 'on') {
       const password = require('node:crypto').randomBytes(10).toString('hex');
       const client = page.context().request;
@@ -35,12 +57,10 @@ const assert = require('node:assert/strict');
       const login = await client.post(url+'login', {form:{password,next:'/'},maxRedirects:0});
       assert.equal(login.status(),303);
       await page.reload();
-      if (!await page.locator('#experimental').isChecked())
-        await page.locator('#experimental').evaluate(el => el.click());
       await panel.waitFor();
       await panel.locator('tbody tr').first().waitFor();
       assert(await page.locator('#sql-warning').isHidden());
-      const policies = panel.locator('#sql-admin select');
+      const policies = panel.locator('tbody select');
       await policies.selectOption('read');
       await panel.getByRole('button', {name: 'Apply policy'}).click();
       await page.waitForFunction(() => document.querySelector('#sql-message').textContent.includes('complete'));
@@ -50,10 +70,30 @@ const assert = require('node:assert/strict');
       await panel.getByRole('button', {name: 'Save settings'}).click();
       await panel.getByText('Saved settings · revision 2').waitFor();
       await page.reload();
-      if (!await page.locator('#experimental').isChecked())
-        await page.locator('#experimental').evaluate(el => el.click());
       await panel.getByText('Saved settings · revision 2').waitFor();
       assert.equal(await panel.locator('input[type=number]').first().inputValue(), '123');
+      await capture('authenticated');
+      const create = panel.getByLabel('New database');
+      await create.fill('orchard');
+      await panel.getByRole('button', {name:'Create Database'}).click();
+      await panel.getByText(/Check the name/).waitFor();
+      await panel.getByText('Saved settings · revision 2').waitFor();
+      await capture('collision');
+      await create.fill('temporary');
+      await panel.getByRole('button', {name:'Create Database'}).click();
+      await panel.getByText('Saved settings · revision 3').waitFor();
+      page.once('dialog', dialog => dialog.accept('renamed'));
+      await panel.locator('tr').filter({hasText:'temporary'}).getByText('Rename').click();
+      await panel.getByText('Saved settings · revision 4').waitFor();
+      page.once('dialog', dialog => dialog.accept('renamed'));
+      await panel.locator('tr').filter({has:page.getByRole('cell',{name:'renamed',exact:true})}).getByText('Drop').click();
+      await panel.getByText('Saved settings · revision 5').waitFor();
+      await page.reload();
+      await panel.getByText('Saved settings · revision 5').waitFor();
+      await panel.getByText('Back to FujiNet').click();
+      await page.waitForURL(url);
+      if (!await page.locator('#experimental').isChecked())
+        await page.locator('#experimental').evaluate(el => el.click());
       await page.locator('#password_current').fill(password);
       page.once('dialog', dialog => dialog.accept());
       await page.locator('#password-remove').click();

@@ -1,6 +1,7 @@
 #pragma once
 
 #include "SqlSettings.h"
+#include "DatabaseCatalog.h"
 #include <deque>
 #include <optional>
 #include <chrono>
@@ -28,6 +29,8 @@ public:
         unsigned rows = 0, columns = 0, idleMinutes = 0, uploadMinutes = 0;
         std::vector<std::string> names;
         SqlStore store;
+        bool lifecycle = false;
+        std::map<std::string, DatabaseCatalog::Summary> summaries;
         std::map<std::string, SqlSettings::Rule> entries;
         std::deque<SqlOutcome> outcomes;
     };

@@ -177,10 +177,12 @@ success_is_true DatabaseCatalog::list(std::vector<std::string> &names, size_t li
     RETURN_SUCCESS_IF(!ec);
 }
 
-DatabaseCatalog::Change DatabaseCatalog::create(std::string_view name) const
+bool DatabaseCatalog::available(std::string_view name, bool creating, bool rename) const
 {
-    if (!eligible(name, true))
-        return Change::Rejected;
+    if (!eligible(name, creating))
+        return false;
+    if (!creating)
+        return !probe(name, true).empty();
     // LIST can omit locked databases. Reserve capacity for every candidate.
     std::error_code scan;
     unsigned occupied = 0;
@@ -191,11 +193,21 @@ DatabaseCatalog::Change DatabaseCatalog::create(std::string_view name) const
         for (auto &c : entry)
             if (c >= 'A' && c <= 'Z')
                 c += 'a'-'A';
-        if (entry.starts_with("fuji-") && entry.ends_with(".db") && ++occupied >= 16)
-            return Change::Limit;
+        if (entry.starts_with("fuji-") && entry.ends_with(".db") && ++occupied >= (rename ? 17u : 16u))
+            return false;
     }
-    if (scan)
+    return !scan;
+}
+
+DatabaseCatalog::Change DatabaseCatalog::create(std::string_view name) const
+{
+    if (!eligible(name, true))
         return Change::Rejected;
+    if (!available(name, true))
+        return Change::Limit;
+    if (lifecycle)
+        if (auto result = lifecycle(name, true))
+            return *result;
     auto file = path(name);
     auto filename = file.string();
     FILE *stream = std::fopen(filename.c_str(), "wbx");
@@ -209,7 +221,7 @@ DatabaseCatalog::Change DatabaseCatalog::create(std::string_view name) const
         rc = sqlite3_exec(db, "PRAGMA application_id=0x46554a49", nullptr, nullptr, nullptr);
     int closed = sqlite3_close_v2(db);
     if (rc == SQLITE_OK && closed == SQLITE_OK)
-        return created ? created(name) : Change::Complete;
+        return Change::Complete;
     std::error_code ec;
     if (!fs::remove(file, ec) || ec || !safeSidecars(file, false))
         return Change::Uncertain;
@@ -223,6 +235,63 @@ DatabaseCatalog::Change DatabaseCatalog::remove(std::string_view name) const
     auto file = lookup(name);
     if (file.empty() || !safeSidecars(file, false))
         return Change::Rejected;
+    if (lifecycle)
+        if (auto result = lifecycle(name, false))
+            return *result;
     std::error_code ec;
     return fs::remove(file, ec) && !ec ? Change::Complete : Change::Uncertain;
+}
+
+DatabaseCatalog::Summary DatabaseCatalog::summary(const fs::path &file)
+{
+    Summary result;
+    std::error_code ec;
+    if (!file.is_absolute() || fs::canonical(file, ec) != file || ec || !owned(file) ||
+        !fs::is_regular_file(file, ec) || ec || fs::hard_link_count(file, ec) != 1 || ec ||
+        !safeSidecars(file, true))
+        return result;
+    sqlite3 *db = nullptr;
+    int rc = sqlite3_open_v2(file.c_str(), &db, SQLITE_OPEN_READONLY | SQLITE_OPEN_NOFOLLOW, nullptr);
+    sqlite3_file *handle = nullptr;
+    unsigned char format[2]{};
+    if (rc == SQLITE_OK)
+        rc = sqlite3_file_control(db, "main", SQLITE_FCNTL_FILE_POINTER, &handle);
+    if (rc == SQLITE_OK)
+        rc = handle->pMethods->xRead(handle, format, sizeof(format), 18);
+    if (rc == SQLITE_OK && format[0] == 1 && format[1] == 1)
+    {
+        sqlite3_db_config(db, SQLITE_DBCONFIG_TRUSTED_SCHEMA, 0, nullptr);
+        sqlite3_limit(db, SQLITE_LIMIT_LENGTH, 65536);
+        unsigned ticks = 0;
+        sqlite3_progress_handler(db, 100, [](void *ctx) -> int {
+            return ++*static_cast<unsigned *>(ctx) > 500;
+        }, &ticks);
+        sqlite3_stmt *stmt = nullptr;
+        rc = sqlite3_prepare_v2(db, "PRAGMA main.table_list", -1, &stmt, nullptr);
+        int count = 0;
+        bool virtualTables = false;
+        if (rc == SQLITE_OK && stmt)
+        {
+            while ((rc = sqlite3_step(stmt)) == SQLITE_ROW)
+            {
+                auto type = sqlite3_column_text(stmt, 2);
+                auto name = sqlite3_column_text(stmt, 1);
+                if (!name || !type)
+                    break;
+                // Without the module, SQLite can label shadow tables as ordinary.
+                if (!sqlite3_stricmp(reinterpret_cast<const char *>(type), "virtual"))
+                    virtualTables = true;
+                if (!sqlite3_stricmp(reinterpret_cast<const char *>(type), "table") &&
+                    sqlite3_strnicmp(reinterpret_cast<const char *>(name), "sqlite_", 7))
+                    ++count;
+            }
+            sqlite3_int64 bytes{};
+            if (rc == SQLITE_DONE && handle->pMethods->xFileSize(handle, &bytes) == SQLITE_OK)
+                result = {bytes, virtualTables ? -1 : count};
+        }
+        sqlite3_finalize(stmt);
+        sqlite3_progress_handler(db, 0, nullptr, nullptr);
+    }
+    sqlite3_close_v2(db);
+    return result;
 }

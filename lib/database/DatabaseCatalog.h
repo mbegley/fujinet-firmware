@@ -4,6 +4,7 @@
 #include <cstdint>
 #include <filesystem>
 #include <functional>
+#include <optional>
 #include <string>
 #include <string_view>
 #include <utility>
@@ -22,6 +23,13 @@ public:
     static constexpr size_t scanLimit = 128;
     success_is_true list(std::vector<std::string> &names, size_t limit = SIZE_MAX) const;
 
+    struct Summary
+    {
+        int64_t bytes = -1;
+        int tables = -1;
+    };
+    static Summary summary(const std::filesystem::path &file);
+    bool available(std::string_view name, bool creating, bool rename = false) const;
     bool privateRoot() const;
     void protect(std::string path)
     {
@@ -29,7 +37,7 @@ public:
             _aliases.push_back(std::move(path));
     }
     std::function<bool(std::string_view)> peerOwns;
-    std::function<Change(std::string_view)> created;
+    std::function<std::optional<Change>(std::string_view, bool)> lifecycle;
     std::function<bool(std::string_view)> protectedName;
     bool reserved(std::string_view name) const;
 

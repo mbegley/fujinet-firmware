@@ -423,7 +423,7 @@ main {
     color: #fff;
 }
 
-.settings .settings-content button {
+.settings .settings-content button, #sql-databases.sql-page button {
     border: 1px solid rgba(0, 0, 0, 0.2);
     height: 2rem;
     line-height: 1.9rem;
@@ -486,7 +486,7 @@ main {
     grid-template-columns: 65% 35%;
 }
 
-.settings input {
+.settings input, #sql-databases.sql-page input:not([type=radio]) {
     border: 1px solid rgba(0, 0, 0, 0.1);
     border-radius: 0.25rem;
     height: 2rem;
@@ -839,13 +839,30 @@ select:focus+.focus {
 }
 
 {% if tweaks.fujinet_pc and components.sql_databases %}
+#sql-databases .settings-content { min-width: 0; }
+#sql-databases .settings-text { padding: 0 .75rem; }
+#sql-databases .settings-text table { font-size: .88rem; }
+#sql-databases .settings-text th, #sql-databases .settings-text td { padding: .25rem .12rem; }
+#sql-databases.sql-page { display:block; overflow-wrap:anywhere; max-width: 54rem; margin: 1rem auto; box-sizing: border-box; }
+#sql-databases.sql-page h1 { margin-top: 0; }
+#sql-databases.sql-page button, #sql-databases.sql-page select { margin: .2rem; }
+#sql-databases.sql-page td small { display: block; }
+#sql-databases.sql-page input { max-width: 100%; box-sizing:border-box; }
+#sql-databases.sql-page button { width:auto; padding:0 .7rem; }
+#sql-databases.sql-page button:disabled { opacity:.6; }
+#sql-databases.sql-page .radio-container label { margin:0; }
+@media (max-width: 560px) {
+    #sql-databases.sql-page tr { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); font-size: .88rem; }
+    #sql-databases.sql-page tr > :last-child { grid-column: 1 / -1; }
+    #sql-databases.sql-page th:last-child { display: none; }
+}
 #sql-databases .sql-content { padding: 0 1rem 1rem; }
 #sql-databases dl { display: grid; grid-template-columns: 42% 1fr; gap: .5rem; }
 #sql-databases dd { margin: 0; }
 #sql-databases table { width: 100%; border-collapse: collapse; }
 #sql-databases th, #sql-databases td { text-align: left; padding: .4rem; border-bottom: 1px solid; overflow-wrap: anywhere; }
 #sql-databases caption { font-weight: bold; text-align: left; }
-#sql-admin label { display:grid; grid-template-columns: 44% 1fr; margin: .6rem 0; align-items:center; }
+#sql-admin fieldset > label, #sql-admin .switch { display:grid; grid-template-columns: 44% 1fr; margin: .6rem 0; align-items:center; }
 #sql-admin input, #sql-admin select { min-width:0; max-width:100%; justify-self:start; }
 #sql-admin small { grid-column:2; overflow-wrap:anywhere; }
 #sql-admin fieldset { margin:.8rem 0; min-width:0; }

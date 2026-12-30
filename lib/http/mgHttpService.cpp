@@ -1606,7 +1606,7 @@ int fnHttpService::api_handler(struct mg_connection *c, struct mg_http_message *
     const string uri(hm->uri.buf, hm->uri.len);
     const bool sql = fnHttpApi::is_sql(uri);
 #ifdef FN_ENABLE_DATABASE
-    if (sql && m == fnHttpApi::method::POST && (uri == "/api/v1/sql/admin" || uri == "/api/v1/sql/admin/"))
+    if (sql && m == fnHttpApi::method::POST && uri != "/api/v1/sql" && uri != "/api/v1/sql/")
     {
         auto header = [hm](const char *key) -> string {
             auto *value = mg_http_get_header(hm, key);
@@ -1714,6 +1714,15 @@ void fnHttpService::cb(struct mg_connection *c, int ev, void *ev_data)
             // password-protected app key manager
             handler_appkeys(c, hm);
         }
+#ifdef FN_ENABLE_DATABASE
+        else if (mg_match(hm->uri, mg_str("/sql-admin"), NULL))
+        {
+            if (http_method_is(hm, "GET"))
+                send_file(c, "sql-admin.html");
+            else
+                mg_http_reply(c, 405, "Allow: GET\r\n", "%s", "Method not allowed");
+        }
+#endif
         else if (mg_match(hm->uri, mg_str("/files"), NULL))
         {
             // password-protected SD card file manager

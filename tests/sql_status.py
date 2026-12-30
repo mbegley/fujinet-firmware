@@ -95,7 +95,9 @@ def authenticate(port):
         return request(port, '/login', 'POST', form={'password': password, 'next': '/'}, status=303)[1]
     change('', first)
     request(port, '/', status=303, accept='text/html')
-    for path in (SQL, SQL+'/', '/index.html', '/file?index.html'):
+    request(port, '/sql-admin', status=303, accept='text/html')
+    request(port, SQL+'/catalog', 'POST', status=401)
+    for path in (SQL, SQL+'/', '/sql-admin', '/file?sql-admin.html', '/api/v1/sql/catalog', '/index.html', '/file?index.html'):
         request(port, path, status=401)
     request(port, cookie='fnsession=invalid', status=401)
     token = login(first)
@@ -103,6 +105,8 @@ def authenticate(port):
     assert b'SQL Databases' in request(port, '/', cookie=token)[0]
     change(first, second, token)
     request(port, cookie=token, status=401)
+    request(port, '/sql-admin', cookie=token, status=401)
+    request(port, SQL+'/catalog', 'POST', cookie=token, status=401)
     token = login(second)
     request(port, '/logout', 'POST', token, status=303)
     request(port, cookie=token, status=401)
@@ -200,9 +204,13 @@ if __name__ == '__main__':
             root = Path(tmp)
             create(root/'fuji-orchard.db')
             create(root/'books-demo.db')
-            for mode, dist in zip(('on', 'off'), sys.argv[1:3]):
-                with instance(Path(dist).resolve(), CONSOLE_DB=root/'books-demo.db',
-                              QUERY_MANAGED=1, CONSOLE_ROOT=root) as port:
+            for mode, dist in zip(('on', 'off', 'empty'), (sys.argv[1], sys.argv[2], sys.argv[1])):
+                options = {} if mode == 'empty' else dict(CONSOLE_DB=root/'books-demo.db', QUERY_MANAGED=1, CONSOLE_ROOT=root)
+                with instance(Path(dist).resolve(), **options) as port:
+                    if mode != 'off':
+                        page = request(port, '/sql-admin')[0]
+                        assert b'FN_PASSWORD_SET' not in page and b'SQL Administration' in page
+                        print('served admin sha256', hashlib.sha256(page).hexdigest(), flush=True)
                     page = request(port, '/')[0]
                     assert b'id="sql-databases"' in page and b'<%FN_PASSWORD_SET%>' not in page
                     print('served page sha256', hashlib.sha256(page).hexdigest(), flush=True)

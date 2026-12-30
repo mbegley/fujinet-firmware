@@ -570,6 +570,8 @@ DatabaseMonitor::Snapshot DatabaseService::describe()
         if (out.managed)
             catalog = &_query->catalog();
     }
+    if (!catalog && _query && _query->catalog().configured() && _store.safeRoot(_store.active.root))
+        catalog = &_query->catalog();
     using Catalog = DatabaseMonitor::Catalog;
     if (catalog)
     {
@@ -585,8 +587,20 @@ DatabaseMonitor::Snapshot DatabaseService::describe()
         else
             out.catalog = Catalog::Ready;
     }
+    out.lifecycle = out.catalog == Catalog::Ready && _store.active.enabled && !_store.restart &&
+        !_store.damaged && _store.safeRoot(_store.active.root);
     for (const auto &name : out.names)
+    {
         out.entries[name] = {_store.active.identity(name), _store.active.access(name)};
+        if (!out.entries[name].identity.empty())
+            out.summaries[name] = DatabaseCatalog::summary(std::filesystem::path(_store.active.root) / ("fuji-" + name + ".db"));
+    }
+    if (out.demo)
+        out.summaries["demo"] = DatabaseCatalog::summary(_path);
+    if (out.booksAvailable)
+        out.summaries["books"] = DatabaseCatalog::summary(_query->_path);
+    if (out.archiveAvailable)
+        out.summaries["archive"] = DatabaseCatalog::summary(_query->_archive);
     return out;
 }
 

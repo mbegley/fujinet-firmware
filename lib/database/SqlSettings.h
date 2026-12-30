@@ -26,6 +26,7 @@ struct SqlSettings
     SqlSettings effective(std::vector<std::string> &sources) const;
 };
 
+struct SqlChange;
 struct SqlStore
 {
     enum class Result { Saved, Failed, Uncertain };
@@ -35,13 +36,15 @@ struct SqlStore
     bool damaged = false, restart = false, blocked = false;
     void load(std::string config, std::string storage);
     bool safeRoot(const std::string &root) const;
+    Result lifecycle(const SqlChange &job);
+    void recover();
     Result persist(const SqlSettings &next) const;
 };
 
 struct SqlChange
 {
     SqlSettings settings;
-    std::string id, name, identity, confirmation;
+    std::string id, name, identity, confirmation, action, destination;
     SqlSettings::Access access{};
     bool operator==(const SqlChange &) const = default;
 };
@@ -50,5 +53,6 @@ struct SqlOutcome
 {
     std::string id, state, confirmation;
     unsigned connections = 0, dirty = 0, transactions = 0, uploads = 0, receipts = 0;
+    bool discarded = false;
     bool destructive() const { return dirty || transactions || uploads; }
 };

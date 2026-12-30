@@ -208,3 +208,42 @@ connection, or a forced discard of staged Q work, requires reopening.
 Increases require an explicit open for write access. An accepted change
 does not commit or save another client's work. Resolve unconfirmed outcomes
 before retrying. Snapshot quotas remain fixed.
+
+### Managed catalog changes on Linux PC
+
+Use an existing private directory on local storage outside the served
+and SD trees. Keep the config and its parent private. The service must
+be the sole writer. Never open databases with external tools while it
+runs. SQLite locks cannot protect the interval between closing the last
+connection and changing the directory entry.
+
+The worker publishes bounded summaries. Size covers the main file only.
+Ordinary tables exclude sqlite_ names, views, virtual and shadow tables.
+Virtual schemas have a null count because absent modules can hide shadow table types. Unknown values are null. A partial scan cannot establish absence.
+Management requires an active, safe catalog with no pending restart.
+Aliases are excluded. Even a clean open blocks rename or deletion unless
+the operator confirms affected cleanup. Check for lost work even if a
+subsequent disk operation fails.
+
+The private FN-SQL-1 settings file keeps its format. A transient
+`.sql.intent` beside it binds the operation to the original revision,
+settings checksums, root, names and file identity. Create initializes an
+exclusive staging file. Rename preserves the rule and drop stages the
+file for removal. After syncing the intent and parent, a no-replace
+rename and directory sync precede settings replacement. Cleanup removes
+the staged deletion before retiring the intent. Recreating a retired name
+starts with the default application gates. Keep backups separately.
+
+Startup can abandon an unmoved operation or complete a proven move.
+On ambiguous identity, incomplete records or unexpected staging files,
+stop the service, preserve the directory and all companion files together
+and inspect against a known good backup. Deleting the intent or resetting
+settings can lose policy or data.
+
+Run the Linux recovery test from the source root with an enabled Debug
+build in $W/ON and Bash. It injects errors only in the test executable.
+
+```bash
+g++ -std=c++20 -Ilib/database -Iinclude -Ilib/sqlite tests/SqlRecoveryTests.cpp "$W/ON/lib/database/libfuji_database.a" "$W/ON/lib/sqlite/libfuji_sqlite.a" -Wl,--wrap={fsync,rename,renameat2,unlink,unlinkat,write,statx,sqlite3_exec} -o "$W/recovery"
+"$W/recovery"
+```

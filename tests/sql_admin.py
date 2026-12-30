@@ -22,12 +22,12 @@ def admin(port, cookie=''):
     raise AssertionError('administration worker did not respond')
 
 
-def post(port, payload, status=202, headers=None):
+def post(port, payload, status=202, headers=None, path=API):
     client = HTTPConnection('127.0.0.1', port, timeout=3)
     try:
         options = {'Origin': f'http://127.0.0.1:{port}', 'X-FujiNet-SQL': '1', 'Content-Type': 'application/json'}
         options.update(headers or {})
-        client.request('POST', API, payload if isinstance(payload, str) else json.dumps(payload), options)
+        client.request('POST', path, payload if isinstance(payload, str) else json.dumps(payload), options)
         response = client.getresponse()
         response.read()
         assert response.status == status, (status, response.status)
