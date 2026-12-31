@@ -23,6 +23,21 @@
     expired: 'The request expired before execution.'
   };
 
+  function problem(result) {
+    if (result.state !== 'limit') return problems[result.state];
+    const limits = {
+      indexedRows:'An explicit index or proposed UNIQUE constraint limits this rebuild to 512 rows.',
+      rows:'This rebuild exceeds 4096 rows.',
+      rowBytes:'A row exceeds 4096 logical bytes including rowid.',
+      instructions:'The SQLite instruction budget was reached.',
+      deadline:'The ten-second job deadline expired.',
+      slice:'A worker step exceeded 25 ms. Check storage latency and load.',
+      space:'Storage or the SQLite page allowance was exhausted. Check free space.',
+      length:'A value or statement exceeded the SQLite length limit.'
+    };
+    return limits[result.reason] ? limits[result.reason] + ' No schema change committed. Review the definition and storage before retrying.' : problems.limit;
+  }
+
   function node(parent, tag, text = '') {
     const n = document.createElement(tag);
     n.textContent = text;
@@ -90,7 +105,7 @@
       history.replaceState(null,'','/sql-schema?'+query);
     }
     if (result.validation) report(result);
-    if (problems[result.state]) throw Error(problems[result.state] +
+    if (problem(result)) throw Error(problem(result) +
       (result.discarded ? ' Affected work was already discarded.' : ''));
     return result;
   }
@@ -125,12 +140,19 @@
   async function preview(operation) {
     review.replaceChildren();
     const draft = {action:'preview',version:schema.version,operation,ticket:'',confirm:'',confirmation:''};
+    const revision = draftRevision;
+    const rebuildDraft = operation.kind==='rebuild';
+    const started = performance.now();
     const result = await request(draft);
+    if (rebuildDraft && revision !== draftRevision) {
+      review.replaceChildren();
+      throw Error('Draft changed during validation. Validate the updated definition.');
+    }
     if (result.state !== 'preview') throw Error('Preview unavailable.');
     feedback.textContent = 'Review the generated statement.';
     node(review,'h3','SQL preview · ' + name);
     node(review,'pre',result.sql);
-    node(review,'p','Valid for 30 seconds. Existing results may require a fresh query before saving.');
+    const expiry = node(review,'p','Preview valid for up to 30 seconds. Existing results may require a fresh query before saving.');
     const rebuild = operation.kind==='rebuild';
     if (rebuild) {
       node(review,'p','The worker will copy and verify each row, replace the table, restore supported indexes and check integrity. Validation is preliminary. Data can change before Apply.');
@@ -144,10 +166,18 @@
       node(review,'strong',rebuild ? 'Confirm the replacement of this table.' : 'Permanent removal with no backup. Dropping a unique index removes its uniqueness rule.');
       typed = field(review,'Type ' + expected + ' to confirm');
     }
-    button(review,'Apply change',() => {
+    const applyButton = button(review,'Apply change',() => {
       if (typed && typed.value !== expected) throw Error('Type the exact name shown in the preview.');
       return apply({...draft,action:'apply',ticket:result.ticket,confirm:typed ? typed.value : ''});
     });
+    if (rebuild) {
+      button(review,'Revalidate',() => preview(operation));
+      setTimeout(() => {
+        if (!expiry.isConnected) return;
+        applyButton.disabled = true;
+        expiry.textContent = 'Preview window ended. Revalidate, then confirm the table name again.';
+      }, Math.max(0,30000-(performance.now()-started)));
+    }
     button(review,'Cancel',() => review.replaceChildren());
     review.scrollIntoView({block:'center'});
   }
@@ -210,6 +240,8 @@
     review.replaceChildren();
     node(editor,'h3','Edit definition · '+before.table);
     node(editor,'p','Validate all rows before applying one atomic change. Defaults affect future inserts only. A new integer primary key must match every existing rowid.');
+    node(editor,'p','WebUI rebuild only · 4096 rows, or 512 with an explicit index or proposed UNIQUE key. Ordinary SQL indexes have no such row cap. The whole database must fit in 256 KiB.');
+    node(editor,'p','Conversions must be exact. For example, text 07 cannot become integer 7 without losing the leading zero.');
     const columns = before.columns.map(c=>column(editor,c));
     const primary = field(editor,'Integer primary key',['',...before.columns.map(c=>c.name)]);
     primary.value=before.primary[0] || '';
@@ -228,7 +260,7 @@
     const summary = node(review,'div');
     node(summary,'p',(v.complete?'Scan complete':'Scan incomplete')+' · '+v.examined+' examined · '+
       (v.examined-v.invalid)+' compatible · '+v.invalid+' incompatible');
-    node(summary,'p','Source '+v.source+' bytes · Output and validation table capped at 1 MiB each. Allow 1 MiB for the journal and 8 MiB free space.');
+    node(summary,'p','Whole database '+v.source+' bytes · 1 MiB page limit each for the database and temporary validation store. At least 8 MiB free required. Journal size varies.');
     node(summary,'p',result.connections+' connections · '+result.dirty+' dirty results · '+result.transactions+
       ' transactions · '+result.uploads+' uploads · '+result.receipts+' unresolved writes');
     const causes = {conversion:'No exact conversion',required:'NULL in required column',rowid:'Key would change rowid',
@@ -395,10 +427,10 @@
     const job=query.get('job');
     if (job && /^[a-f0-9]{24}$/.test(job)) {
       const outcome=await read(endpoint+'/'+job);
-      feedback.textContent='Job '+job+' · '+outcome.state+'. '+(problems[outcome.state] || 'Review the schema before continuing.');
+      feedback.textContent='Job '+job+' · '+outcome.state+'. '+(problem(outcome) || 'Review the schema before continuing.');
       report(outcome);
       query.delete('job');
-      link(review,null);
+      if (name) link(review,null);
       return;
     }
     const [summary, admin] = await Promise.all([read('/api/v1/sql'), read('/api/v1/sql/admin')]);
@@ -443,13 +475,22 @@
       node(detail,'p','Foreign key '+id+'.'+(seq+1)+' · '+from+' → '+parent+'.'+(to??'primary key')+' · Update '+update+' · Delete '+del);
     for (const [,title,owner,sql] of schema.objects)
       if (owner===selected) node(detail,'pre',sql || title);
-    const draft = writable && db.bytes<=262144 && new Set(indexes.filter(i=>i[3]==='c').map(i=>i[1])).size<=1 && original(selected,columns,indexes);
+    const restriction = !writable ? 'This database is inspection only.' :
+      db.bytes>262144 ? 'The whole database exceeds 256 KiB.' :
+      indexes.filter(i=>i[3]==='c').length>1 ? 'Only one single-column explicit index is supported.' :
+      schema.foreignKeys?.some(f=>f[0]===selected || f[4].toLowerCase()===selected.toLowerCase()) ?
+        'This table participates in a foreign key.' : '';
+    const draft = !restriction && original(selected,columns,indexes);
     if (draft) button(detail,'Edit definition',()=>editDefinition(draft));
-    else node(detail,'p','Rebuild unavailable. Check file size, dependencies and supported column definitions.');
+    else node(detail,'p','Rebuild unavailable. '+(restriction || 'Requires a recognized definition with up to eight columns and at most one primary key column.'));
     if (writable) modify(selected,columns.map(c=>c[1]),[...new Set(indexes.filter(i=>i[3]==='c').map(i=>i[1]))]);
   }
 
-  editor.oninput = () => review.replaceChildren();
+  let draftRevision = 0;
+  editor.oninput = () => {
+    ++draftRevision;
+    review.replaceChildren();
+  };
   window.addEventListener('pageshow',event => { if (event.persisted) location.reload(); });
   load().catch(error => { feedback.textContent = error.message; });
 })();

@@ -225,6 +225,7 @@
     if (data.active) {
       const job = data.active;
       element(admin,'p','Table change '+job.id+' · '+job.phase+' · '+job.rows+' rows. Refresh for updates.');
+      element(admin,'a','Follow job').href = '/sql-schema?job='+encodeURIComponent(job.id);
       if (job.phase!=='committing') {
         const stop = element(admin,'button','Cancel job');
         stop.onclick = async () => {
@@ -249,7 +250,7 @@
         !data.effective.root ? 'Set a private directory for managed databases.' :
         summary.catalog === 'incomplete' ? catalog.incomplete :
         'Check directory ownership, permissions and separation from SD and web files.';
-      element(guide,'p',issue + ' Startup aliases stay separate. Enable Q managed read for Atari access.');
+      element(guide,'p',issue + ' Startup aliases stay separate. Q grants control Atari access. Administration works without them.');
       const setup = element(guide,'button','Configure Database Storage');
       setup.type = 'button';
       setup.onclick = () => {
@@ -337,7 +338,11 @@
     if (data.operations.length) {
       const recent = element(admin, 'details');
       element(recent, 'summary', 'Recent operations');
-      for (const op of data.operations) element(recent, 'p', op.id + ' · ' + op.state + (op.discarded ? ' · affected work discarded' : ''));
+      for (const op of data.operations) {
+        const item = element(recent,'p',op.id+' · '+op.state+(op.discarded ? ' · affected work discarded' : ''));
+        if (op.validationAvailable)
+          element(item,'a',' View validation').href = '/sql-schema?job='+encodeURIComponent(op.id);
+      }
     }
   }
 

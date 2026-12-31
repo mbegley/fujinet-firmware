@@ -67,10 +67,20 @@ struct Work
     Clock::time_point slice = Clock::now(), end = slice + std::chrono::seconds(10);
     Status state = status();
     bool exhausted = false;
+    const char *limit = "";
     bool stop()
     {
         auto now = Clock::now();
-        exhausted |= state.instructions >= 2000000 || now >= end || now - slice >= std::chrono::milliseconds(25);
+        if (!exhausted)
+        {
+            if (state.instructions >= 2000000)
+                limit = "instructions";
+            else if (now >= end)
+                limit = "deadline";
+            else if (now - slice >= std::chrono::milliseconds(25))
+                limit = "slice";
+            exhausted = *limit != 0;
+        }
         return exhausted || cancelled.load();
     }
     void publish(Phase phase)
@@ -208,7 +218,10 @@ int transfer(sqlite3 *db, const SqlChange &job, const Definition &def, const std
     while ((rc=sqlite3_step(row))==SQLITE_ROW)
     {
         if (report.examined>=limit)
+        {
+            work.limit = def.index.empty() && !job.unique ? "rows" : "indexedRows";
             return SQLITE_TOOBIG;
+        }
         auto key = sqlite3_column_int64(row,0);
         unsigned bytes = 8;
         bool invalid = false;
@@ -229,7 +242,10 @@ int transfer(sqlite3 *db, const SqlChange &job, const Definition &def, const std
             int type = sqlite3_column_type(row,i);
             bytes += type==SQLITE_NULL ? 0 : type==SQLITE_BLOB || type==SQLITE_TEXT ? sqlite3_column_bytes(row,i) : 8;
             if (bytes>4096)
+            {
+                work.limit = "rowBytes";
                 return SQLITE_TOOBIG;
+            }
             if (field.required && type==SQLITE_NULL)
                 reject(i,"required");
             if (field.name==job.primary && (type!=SQLITE_INTEGER || sqlite3_column_int64(row,i)!=key))
@@ -442,7 +458,10 @@ void run(const SqlSettings &settings, const SqlChange &job, SqlOutcome &out, con
         if (cancelled)
             out.state = "cancelled";
         else if (work.exhausted || rc==SQLITE_FULL || rc==SQLITE_TOOBIG)
+        {
             out.state = "limit";
+            out.reason = *work.limit ? work.limit : rc==SQLITE_FULL ? "space" : "length";
+        }
         else if (rc==SQLITE_CONSTRAINT)
             out.state = "constraint";
     }

@@ -111,7 +111,9 @@ def check(dist,folder):
             assert db.execute('SELECT v FROM items WHERE id=4').fetchone()==(None,)
             db.execute('UPDATE items SET other=zeroblob(4096) WHERE id=4')
         db.close()
-        validation=run(port,draft,'limit')['validation']
+        result=run(port,draft,'limit')
+        assert result['reason']=='rowBytes',result
+        validation=result['validation']
         assert not validation['complete']
         with sqlite3.connect(path) as db:
             assert db.execute('SELECT length(other) FROM items WHERE id=4').fetchone()==(4096,)

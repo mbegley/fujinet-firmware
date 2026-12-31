@@ -136,3 +136,12 @@ to the schema endpoint with the same SQL headers. A 202 requests cancellation,
 a 409 means cancellation is unavailable. Check the terminal outcome before
 taking further action. After a lost response or restart verify the schema
 and data independently before submitting any new change.
+
+Recent operations with `validationAvailable` link to the protected job
+result. The summary contains no row previews. A rebuild limit can include
+a `reason` of `rows`, `indexedRows`, `rowBytes`, `length`, `space`,
+`instructions`, `slice` or `deadline`. These describe the stopped job.
+The 512-row ceiling applies only to definition rebuilds with an explicit
+index or a proposed UNIQUE group. It does not limit ordinary SQL indexing.
+Revalidate requests a new preview and requires fresh confirmation. Neither
+preview nor revalidation extends a previous Force authorization.

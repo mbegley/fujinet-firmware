@@ -829,6 +829,8 @@ fnHttpApi::response h_sql_admin(const request &r)
         auto *item = cJSON_CreateObject();
         cJSON_AddItemToArray(history, item);
         operationJson(item, op);
+        if (op.validation)
+            cJSON_AddBoolToObject(item, "validationAvailable", true);
     }
     return from_cjson(root);
 }
