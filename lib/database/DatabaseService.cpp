@@ -1,3 +1,4 @@
+#include "TableRebuild.h"
 #ifdef FN_REBUILD_TEST
 #include "SqlRebuild.h"
 #endif
@@ -26,6 +27,8 @@ void DatabaseService::shutdown()
     {
         std::lock_guard lock(_mutex);
         _stop = true;
+        if (_monitor->job && _monitor->job->object=="rebuild")
+            TableRebuild::cancel(_monitor->job->id);
         _monitor->result = {};
         _monitor->result.state = DatabaseMonitor::State::Stopped;
         if (_console)
@@ -442,6 +445,8 @@ void DatabaseService::run()
             if (job.action == "rebuild")
                 SqlRebuild::finish(outcome);
 #endif
+            if (job.object=="rebuild")
+                TableRebuild::finish(outcome);
             _monitor->history.emplace_back(std::move(job), std::move(outcome));
             if (_monitor->history.size() > 8)
                 _monitor->history.pop_front();
@@ -628,6 +633,8 @@ int DatabaseMonitor::enqueue(SqlChange change)
     if (change.action == "rebuild" && SqlRebuild::queue(change.id) != SqlRebuild::Admission::Accepted)
         return 409;
 #endif
+    if (change.object=="rebuild" && TableRebuild::queue(change.id)!=TableRebuild::Admission::Accepted)
+        return 409;
     monitor->job = std::move(change);
     monitor->submitted = std::chrono::steady_clock::now();
     monitor->changed.notify_one();

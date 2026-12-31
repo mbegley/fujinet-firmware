@@ -157,19 +157,35 @@ SqlSettings SqlSettings::effective(std::vector<std::string> &sources) const
 
 bool SqlStore::safeRoot(const std::string &root) const
 {
+    return rootIssue(root).empty();
+}
+
+std::string SqlStore::rootIssue(const std::string &root) const
+{
     if (root.empty())
-        return true;
+        return {};
+    std::error_code error;
+    if (!fs::path(root).is_absolute())
+        return "absolute";
+    if (!fs::is_directory(root, error))
+        return "directory";
+    if (fs::canonical(root, error) != root || error)
+        return "canonical";
     if (!DatabaseCatalog(root.c_str()).privateRoot())
-        return false;
+        return "private";
+#ifdef __linux__
+    if (::access(root.c_str(),R_OK | W_OK | X_OK))
+        return "access";
+#endif
     for (const auto &path : {sd, std::string("data"), file})
     {
         std::error_code ec;
         auto other = fs::weakly_canonical(fs::absolute(path.empty() ? "SD" : path, ec), ec);
         if (ec || other.empty() || other == root || other.string().starts_with(root + "/") ||
             root.starts_with(other.string() + "/"))
-            return false;
+            return "overlap";
     }
-    return true;
+    return {};
 }
 
 void SqlStore::load(std::string config, std::string storage)

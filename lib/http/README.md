@@ -118,3 +118,21 @@ Supported operations create, rename or drop a table, add, rename or drop
 a column, and create or drop an index. The browser sends structured fields.
 See [schema examples](../../tests/sql_schema.py) and
 [worker limits](../database/README.md#direct-schema-changes-on-atari-pc).
+
+For a definition change, use the same schema preview and apply workflow
+with an operation containing exactly `kind` set to `rebuild`, `table`,
+`before` and `after`. Both definitions are complete structured
+`createTable` operations. The entire JSON request must fit in 2048 bytes.
+Apply requires the exact table name in `confirm` and a fresh preview ticket
+valid for 30 seconds. Changes to affected client work require separate
+Force consent. See [examples](../../tests/sql_advanced.py).
+
+Poll GET `/api/v1/sql/schema/<id>` for phase, rows and logical bytes.
+A 202 without progress can also mean the ID is unknown or evicted. The
+last eight outcomes are volatile. A 200 response includes the outcome and,
+when available, validation counts and up to 20 offending rowids with bounded
+previews. Keep those responses private. POST `{"action":"cancel","id":"…"}`
+to the schema endpoint with the same SQL headers. A 202 requests cancellation,
+a 409 means cancellation is unavailable. Check the terminal outcome before
+taking further action. After a lost response or restart verify the schema
+and data independently before submitting any new change.

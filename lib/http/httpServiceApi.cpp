@@ -3,6 +3,7 @@
 #include "DatabaseService.h"
 #include <algorithm>
 #include "SqlSchemaRequest.h"
+#include "TableRebuild.h"
 #endif
 
 #include "compat_string.h"
@@ -683,6 +684,8 @@ void operationJson(cJSON *item, const SqlOutcome &op)
 {
     cJSON_AddStringToObject(item, "id", op.id.c_str());
     cJSON_AddStringToObject(item, "state", op.state.c_str());
+    if (!op.reason.empty())
+        cJSON_AddStringToObject(item, "reason", op.reason.c_str());
     cJSON_AddStringToObject(item, "confirmation", op.confirmation.c_str());
     cJSON_AddBoolToObject(item, "discarded", op.discarded);
     cJSON_AddNumberToObject(item, "connections", op.connections);
@@ -690,6 +693,37 @@ void operationJson(cJSON *item, const SqlOutcome &op)
     cJSON_AddNumberToObject(item, "transactions", op.transactions);
     cJSON_AddNumberToObject(item, "uploads", op.uploads);
     cJSON_AddNumberToObject(item, "receipts", op.receipts);
+}
+
+void addValidation(cJSON *result, const SqlOutcome::Validation &validation)
+{
+    auto report = cJSON_AddObjectToObject(result,"validation");
+    cJSON_AddNumberToObject(report,"source",validation.source);
+    cJSON_AddNumberToObject(report,"examined",validation.examined);
+    cJSON_AddNumberToObject(report,"invalid",validation.invalid);
+    cJSON_AddBoolToObject(report,"complete",validation.complete);
+    auto counts = cJSON_AddObjectToObject(report,"counts");
+    for (const auto &[reason,count] : validation.counts)
+        cJSON_AddNumberToObject(counts,reason.c_str(),count);
+    auto failures = cJSON_AddArrayToObject(report,"failures");
+    for (const auto &failure : validation.failures)
+    {
+        auto item = cJSON_CreateObject();
+        cJSON_AddItemToArray(failures,item);
+        cJSON_AddStringToObject(item,"key",failure.key.c_str());
+        cJSON_AddStringToObject(item,"column",failure.field.c_str());
+        cJSON_AddStringToObject(item,"reason",failure.reason.c_str());
+        cJSON_AddStringToObject(item,"value",failure.value.c_str());
+    }
+}
+
+void addProgress(cJSON *result, const TableRebuild::Status &active)
+{
+    constexpr const char *phases[] = {"idle","queued","preparing","validating","copying","replacing","committing","finished"};
+    cJSON_AddStringToObject(result,"id",active.id.c_str());
+    cJSON_AddStringToObject(result,"phase",phases[static_cast<unsigned>(active.phase)]);
+    cJSON_AddNumberToObject(result,"rows",active.rows);
+    cJSON_AddNumberToObject(result,"bytes",active.bytes);
 }
 
 fnHttpApi::response h_schema(const request &r)
@@ -701,6 +735,12 @@ fnHttpApi::response h_schema(const request &r)
         auto job = SqlSchemaRequest::parse(r.body, r.body_len);
         if (!job)
             return json_error("invalid schema request", 400);
+        if (job->action=="cancel")
+        {
+            if (TableRebuild::cancel(job->id)!=TableRebuild::Cancellation::Requested)
+                return json_error("Unknown job or commit already started",409);
+            return {R"({"state":"requested"})",202};
+        }
         int status = DatabaseMonitor::enqueue(*job);
         if (status >= 400)
             return json_error("busy or duplicate ID", status);
@@ -709,6 +749,14 @@ fnHttpApi::response h_schema(const request &r)
     if (r.body_len || r.schemaId.size() < 8 || r.schemaId.size() > 64 ||
         r.schemaId.find_first_not_of("0123456789abcdef-") != string::npos)
         return json_error("invalid operation", 400);
+    auto active = TableRebuild::status();
+    if (active.id==r.schemaId && active.phase!=TableRebuild::Phase::Finished)
+    {
+        auto result = cJSON_CreateObject();
+        cJSON_AddStringToObject(result,"state","pending");
+        addProgress(result,active);
+        return from_cjson(result,202);
+    }
     auto info = DatabaseMonitor::current();
     for (const auto &op : info.outcomes)
     {
@@ -716,6 +764,8 @@ fnHttpApi::response h_schema(const request &r)
             continue;
         auto result = cJSON_CreateObject();
         operationJson(result, op);
+        if (op.validation)
+            addValidation(result,*op.validation);
         if (op.state == "preview" && op.detail)
         {
             cJSON_AddStringToObject(result, "sql", op.detail->c_str());
@@ -770,6 +820,9 @@ fnHttpApi::response h_sql_admin(const request &r)
         cJSON_AddStringToObject(item, "identity", rule.identity.c_str());
         cJSON_AddStringToObject(item, "access", policyName(rule.access));
     }
+    auto active = TableRebuild::status();
+    if (!active.id.empty() && active.phase!=TableRebuild::Phase::Finished)
+        addProgress(cJSON_AddObjectToObject(root,"active"),active);
     auto *history = cJSON_AddArrayToObject(root, "operations");
     for (const auto &op : info.outcomes)
     {

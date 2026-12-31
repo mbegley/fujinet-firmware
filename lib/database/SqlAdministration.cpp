@@ -1,3 +1,4 @@
+#include "TableRebuild.h"
 #ifdef FN_REBUILD_TEST
 #include "SqlRebuild.h"
 #endif
@@ -60,6 +61,31 @@ void DatabaseService::administer(const SqlChange &job, SqlOutcome &out)
         job.action == "rebuild" ||
 #endif
         job.action == "inspect" || job.action == "preview" || job.action == "apply";
+    const bool rebuild = job.object=="rebuild";
+    auto runRebuild = [&]() {
+        TableRebuild::reserved = job.name;
+        auto yield = [&]() {
+            std::unique_lock lock(_mutex);
+            _changing = false;
+            if (!_stop)
+                serviceClients(lock);
+            if (_stop)
+                TableRebuild::cancel(job.id);
+        };
+        TableRebuild::run(old,job,out,yield,_schemaStamp);
+        TableRebuild::reserved = {};
+        std::lock_guard lock(_mutex);
+        _changing = true;
+    };
+    auto issueTicket = [&]() {
+        uint64_t token{};
+        sqlite3_randomness(sizeof(token), &token);
+        out.ticket = std::to_string(token);
+        _schemaPlan = job;
+        _schemaPlan.action = "apply";
+        _schemaPlan.ticket = out.ticket;
+        _schemaExpiry = Clock::now() + std::chrono::seconds(30);
+    };
     const bool lifecycle = !schema && !job.action.empty();
     auto eligible = [&] {
         auto fresh = describe();
@@ -95,7 +121,7 @@ void DatabaseService::administer(const SqlChange &job, SqlOutcome &out)
         }
         else
 #endif
-        if (schema)
+        if (schema && !(rebuild && job.action=="preview"))
         {
             if (job.action == "inspect")
             {
@@ -108,15 +134,7 @@ void DatabaseService::administer(const SqlChange &job, SqlOutcome &out)
                 _schemaPlan = {};
                 Schema::run(old, job, out, Schema::Stage::Preview, _schemaStamp);
                 if (out.state == "preview")
-                {
-                    uint64_t token{};
-                    sqlite3_randomness(sizeof(token), &token);
-                    out.ticket = std::to_string(token);
-                    _schemaPlan = job;
-                    _schemaPlan.action = "apply";
-                    _schemaPlan.ticket = out.ticket;
-                    _schemaExpiry = Clock::now() + std::chrono::seconds(30);
-                }
+                    issueTicket();
                 return;
             }
             auto input = job;
@@ -136,7 +154,8 @@ void DatabaseService::administer(const SqlChange &job, SqlOutcome &out)
         next = _store.saved;
         next.rules[job.name] = {job.identity, job.access};
     }
-    if (!next.valid() || !_store.safeRoot(next.root) || next.rules.size() > 16)
+    out.reason = _store.rootIssue(next.root);
+    if (!next.valid() || !out.reason.empty() || next.rules.size() > 16)
     {
         out.state = "invalid";
         return;
@@ -206,6 +225,16 @@ void DatabaseService::administer(const SqlChange &job, SqlOutcome &out)
                     out.dirty += !edit.pending.empty();
             }
     }
+    if (rebuild && job.action=="preview")
+    {
+        _schemaPlan = {};
+        runRebuild();
+        if (out.state=="preview")
+            issueTicket();
+        else if (out.state=="uncertain")
+            _store.damaged = true;
+        return;
+    }
     if (out.receipts)
     {
         out.state = "unresolved";
@@ -236,6 +265,14 @@ void DatabaseService::administer(const SqlChange &job, SqlOutcome &out)
         return;
     if ((lifecycle || schema) && !eligible())
         return;
+    if (rebuild)
+    {
+        TableRebuild::run(old,job,out,{},_schemaStamp);
+        if (out.state=="uncertain")
+            _store.damaged = true;
+        if (out.state!="eligible")
+            return;
+    }
     if (schema)
     {
         _schemaPlan = {};
@@ -373,6 +410,8 @@ void DatabaseService::administer(const SqlChange &job, SqlOutcome &out)
             _changing = true;
         }
 #endif
+        else if (rebuild)
+            runRebuild();
         else
             Schema::run(old, job, out, Schema::Stage::Apply, _schemaStamp);
         if (out.state == "uncertain")

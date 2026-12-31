@@ -1,5 +1,8 @@
 #ifdef FN_REBUILD_TEST
 #include "SqlRebuild.h"
+namespace TableRebuild = SqlRebuild;
+#else
+#include "TableRebuild.h"
 #endif
 #include "QueryProtocol.h"
 #include "DatabaseCatalog.h"
@@ -315,10 +318,8 @@ success_is_true QueryProtocol::read(char command, uint16_t aux, Frame &frame, si
 QueryProtocol::Error QueryProtocol::open(Channel &channel, std::string_view name)
 {
     auto canonical = normalize(name);
-#ifdef FN_REBUILD_TEST
-    if (!SqlRebuild::reserved.empty() && (canonical == SqlRebuild::reserved || canonical == "@catalog"))
+    if (!TableRebuild::reserved.empty() && (canonical == TableRebuild::reserved || canonical == "@catalog"))
         return Error::Busy;
-#endif
     if (canonical == "@errors" && channel.diagnostics)
     {
         if (channel.config & ~2)
@@ -381,13 +382,11 @@ QueryProtocol::Error QueryProtocol::perform(Channel &channel, size_t budget)
 {
     std::string_view body(reinterpret_cast<const char *>(channel.last.data()+sizeof(Header)), channel.request.size);
     auto op = channel.request.operation;
-#ifdef FN_REBUILD_TEST
-    if (!SqlRebuild::reserved.empty() && op != Operation::Start && !opening(op) &&
-        (channel.database == SqlRebuild::reserved || channel.database == "@catalog") &&
+    if (!TableRebuild::reserved.empty() && op != Operation::Start && !opening(op) &&
+        (channel.database == TableRebuild::reserved || channel.database == "@catalog") &&
         op != Operation::Meta && op != Operation::Name && op != Operation::Fields &&
         op != Operation::Field && op != Operation::Position && op != Operation::Seek && op != Operation::Close)
         return Error::Busy;
-#endif
     if (_policy && op != Operation::Close && op != Operation::Meta &&
         _policy->rules.contains(channel.database) && _policy->access(channel.database) == SqlSettings::Access::Disabled)
         return Error::Permission;

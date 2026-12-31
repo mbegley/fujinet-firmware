@@ -276,9 +276,39 @@ affected edits and uploads and rolls back affected transactions even if
 the schema change subsequently fails. Schedule changes between client
 operations because other databases share the worker and admission fence.
 
+### Editing a table definition on Atari PC
+
+On a managed database, Edit definition submits a single proposed replacement.
+Column names and order stay fixed. The original CREATE statement must match
+the structured generator exactly. Supported changes include affinity, literal
+defaults, required fields, a comparison per column, one UNIQUE group and an
+INTEGER primary key matching existing rowids. Defaults only affect future
+inserts. Independent tables can coexist. Foreign keys involving the target,
+views, triggers, virtual tables and unrecognized definitions prevent rebuilding.
+One canonical single-column ASC or DESC index can be recreated.
+
+Validation opens main read-only and inserts into a temporary table. Apply
+validates again inside BEGIN IMMEDIATE, checks copied values after affinity,
+replaces the table, restores the index and checks integrity and foreign keys
+before commit. Both passes preserve NULL where permitted. Unchanged columns
+and NUMERIC retain exact storage classes and values. Integer conversion
+requires exact range and representation. Text conversions use canonical
+decimal integers and round-trip finite doubles with a decimal point or
+exponent. Alternate spellings and conversions between text and blobs fail.
+No Force option can bypass these checks.
+
+Use local, private, rollback-journal storage with 4096-byte pages and at
+least 8 MiB available. The source limit is 256 KiB. Each replacement or
+temporary database has a 256-page ceiling. Allow up to eight columns and
+4096 logical bytes including rowid per record. The row limit is 4096,
+reduced to 512 with an explicit index or destination UNIQUE group.
+The worker services other clients every 16 rows. Its 25 ms slice, ten
+second job deadline and estimated two million VM instructions are cooperative.
+Commit, rollback and storage stalls can delay other clients.
+
 ### Testing a bounded table rebuild
 
-Production builds have no rebuild command. The Linux test executable
+The Linux test executable
 can require an existing nullable column on a narrowly supported table.
 It uses the same worker, administration mailbox and conflict checks.
 The fixture accepts only a dedicated managed database with one canonical

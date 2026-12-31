@@ -205,6 +205,36 @@ inline string generate(cJSON *op, SqlChange &job)
         return {};
     auto table = quote(job.table);
     auto kind = job.object;
+    if (kind == "rebuild" && shape(op, {"kind","table","before","after"}))
+    {
+        auto before = get(op,"before"), after = get(op,"after");
+        for (auto def : {before,after})
+            if (text(def,"kind")!="createTable" || text(def,"table")!=job.table ||
+                !cJSON_IsNull(get(def,"foreign")) || cJSON_GetArraySize(get(def,"primary"))>1)
+                return {};
+        job.original = create(before,table);
+        auto sql = create(after,table);
+        if (job.original.empty() || sql.empty() || job.original==sql)
+            return {};
+        auto a = get(before,"columns"), b = get(after,"columns");
+        int length = cJSON_GetArraySize(a);
+        if (length>8 || length!=cJSON_GetArraySize(b))
+            return {};
+        auto pk = get(after,"primary");
+        if (pk->child)
+            job.primary = pk->child->valuestring;
+        job.unique = get(after,"unique")->child != nullptr;
+        for (int i=0; i<length; ++i)
+        {
+            auto x = cJSON_GetArrayItem(a,i), y = cJSON_GetArrayItem(b,i);
+            auto name = text(y,"name"), type = text(y,"type");
+            if (text(x,"name")!=name || fold(name)=="rowid" || (name==job.primary && type!="INTEGER"))
+                return {};
+            job.fields.push_back({name, type==text(x,"type") ? "" : type, bool(cJSON_IsTrue(get(y,"required")))});
+        }
+        job.target = job.table;
+        return sql;
+    }
     if (kind == "createTable")
         return create(op,table);
     if (kind == "dropTable" && shape(op, {"kind","table"}))
@@ -265,7 +295,11 @@ inline optional<SqlChange> parse(const char *body, size_t length)
         return true;
     };
     if (job.id.size()<8 || job.id.size()>64 || job.id.find_first_not_of("0123456789abcdef-")!=string::npos ||
-        !DatabaseCatalog::valid(job.name) || job.identity.empty() || job.identity.size()>128 ||
+        !cJSON_IsString(get(root,"id")))
+        return {};
+    if (job.action=="cancel" && shape(root,{"action","id"}))
+        return job;
+    if (!DatabaseCatalog::valid(job.name) || job.identity.empty() || job.identity.size()>128 ||
         !number("revision",job.settings.revision))
         return {};
     if (job.action=="inspect" && shape(root, {"action","id","name","identity","revision"}))

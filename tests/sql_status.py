@@ -31,7 +31,7 @@ def request(port, path=SQL, method='GET', cookie='', form=None, status=200, acce
         if path.startswith(SQL) and response.status != 401:
             assert not response.getheader('Access-Control-Allow-Origin')
             assert response.getheader('Cache-Control') == 'no-store'
-            assert len(body) < 4096
+            assert len(body) < (70000 if path.startswith(SQL+'/schema/') else 4096)
         return body, response.getheader('Set-Cookie', '').split(';')[0]
     finally:
         conn.close()

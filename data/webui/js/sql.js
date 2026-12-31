@@ -155,16 +155,44 @@
   async function submit(change, scope, confirmation = '') {
     const id = Array.from(crypto.getRandomValues(new Uint8Array(12)), n => n.toString(16).padStart(2, '0')).join('');
     message.textContent = 'Checking changes…';
-    panel.querySelectorAll('button').forEach(button => { button.disabled = true; });
+    const buttons = [...panel.querySelectorAll('button:enabled')];
+    buttons.forEach(button => { button.disabled = true; });
     try {
       const response = await fetch(change.action ? '/api/v1/sql/catalog' : endpoint, {
         method: 'POST', mode: 'same-origin', cache: 'no-store',
         headers: {'Content-Type': 'application/json', 'X-FujiNet-SQL': '1'},
         body: JSON.stringify({...change, id, confirmation})
       });
-      if (!response.ok) throw new Error('Request rejected. Check settings, refresh and verify your session.');
+      if (!response.ok) throw new Error(({401:'Sign in again.',403:'Reload this page from the device address.',
+        409:'Another operation is active. Check recent operations before retrying.',
+        400:'Settings rejected. Check the values and private directory (512 bytes maximum).',
+        503:'Worker unavailable. Verify settings before retrying.'})[response.status] || 'Request rejected.');
       const data = await settings(id);
       const op = data.operations.find(item => item.id === id);
+      if (!change.action && !change.name && !['restart','complete','conflict'].includes(op.state)) {
+        const reasons = {
+          absolute:'Enter the absolute path to an existing directory.',
+          directory:'Directory missing or inaccessible. Create it first and check access.',
+          canonical:'Use the full directory path without symbolic links, dot segments or a trailing slash.',
+          access:'Grant the firmware user read, write and search permissions on this directory.',
+          private:'The firmware user must own the directory. Remove group and other access (chmod 700).',
+          overlap:'Keep storage separate from SD, web files and the configuration file.'
+        };
+        const errors = {invalid:'Check the settings and storage limits.',stale:'Settings changed. Reload before retrying.',
+          failed:'Could not save the SQL settings file. Check configuration directory permissions and free space.',
+          expired:'The worker did not start in time. Try again.',unresolved:'Reconcile outstanding writes before saving.',
+          uncertain:'Save outcome uncertain. Stop and verify the settings file before restarting.'};
+        const reason = reasons[op.reason];
+        message.textContent = (reason || errors[op.state] || 'Check current settings before retrying.') +
+          (['invalid','failed','expired'].includes(op.state) ? ' Saved settings were retained.' : '');
+        if (reason) {
+          const input = admin.querySelector('#sql-root');
+          input.setAttribute('aria-invalid','true');
+          input.focus();
+        }
+        message.scrollIntoView({block:'center'});
+        return;
+      }
       const counts = op.connections + ' connections, ' + op.dirty + ' dirty results, ' +
         op.transactions + ' transactions, ' + op.uploads + ' uploads, ' + op.receipts + ' unresolved outcomes.';
       const detail = {unavailable: 'Check the name, capacity and file identity', stale: 'Refresh and try again',
@@ -175,21 +203,60 @@
           confirm(scope + '\n' + counts + '\nClose affected sessions, discard unsaved changes and roll back transactions? This cannot be undone.')) {
         return submit(change, scope, op.confirmation);
       }
+      if (op.state === 'conflict') return;
+      if (!change.action && !change.name)
+        message.textContent = op.state === 'restart' ? 'Settings saved. Restart FujiNet to use them.' :
+          'Settings saved. Check effective values for startup overrides.';
       await load();
     } catch (error) {
       message.textContent = error.message + ' Operation ' + id;
+      message.scrollIntoView({block:'center'});
+    } finally {
+      buttons.forEach(button => { button.disabled = false; });
     }
   }
 
-  function controls(data) {
+  function controls(data, summary) {
     admin.replaceChildren();
     if (data.damaged) {
       element(admin, 'p', 'SQL configuration unavailable. Check the private settings file and root before restarting.');
       return;
     }
+    if (data.active) {
+      const job = data.active;
+      element(admin,'p','Table change '+job.id+' · '+job.phase+' · '+job.rows+' rows. Refresh for updates.');
+      if (job.phase!=='committing') {
+        const stop = element(admin,'button','Cancel job');
+        stop.onclick = async () => {
+          stop.disabled = true;
+          try {
+            const reply = await fetch('/api/v1/sql/schema',{method:'POST', mode:'same-origin',
+              headers:{'Content-Type':'application/json','X-FujiNet-SQL':'1'},
+              body:JSON.stringify({action:'cancel',id:job.id})});
+            message.textContent = reply.status===202 ? 'Cancellation requested. Refresh to verify rollback.' :
+              'Check recent operations. The job may already have finished.';
+          } catch { message.textContent = 'Outcome unknown. Refresh and verify.'; }
+        };
+      }
+    }
     if (data.restart) element(admin, 'p', 'Restart required. ' + (data.blocked ? 'Application access paused.' : ''));
     if (data.overrides.length) element(admin, 'p', 'Startup environment: ' + data.overrides.join(', '));
     element(actions, 'p', 'Size is the main file only. Counts exclude internal tables and are unavailable for databases with virtual tables. Locked and WAL files may be omitted. R/W requires a permitted writable open.');
+    if (!data.lifecycle && !data.restart) {
+      const guide = element(actions,'div');
+      guide.className = 'sql-storage-guide';
+      const issue = !data.saved.enabled ? 'Enable the SQL service and set a private directory for managed databases.' :
+        !data.effective.root ? 'Set a private directory for managed databases.' :
+        summary.catalog === 'incomplete' ? catalog.incomplete :
+        'Check directory ownership, permissions and separation from SD and web files.';
+      element(guide,'p',issue + ' Startup aliases stay separate. Enable Q managed read for Atari access.');
+      const setup = element(guide,'button','Configure Database Storage');
+      setup.type = 'button';
+      setup.onclick = () => {
+        box.scrollIntoView({block:'start'});
+        inputs.root.focus({preventScroll:true});
+      };
+    }
     const create = element(actions, 'form');
     const input = element(element(create, 'label', 'New database '), 'input');
     input.maxLength = 16;
@@ -230,6 +297,11 @@
       }
       const row = element(box, 'label', label);
       const input = inputs[key] = element(row, 'input');
+      if (key === 'root') {
+        input.id = 'sql-root';
+        input.setAttribute('aria-describedby','sql-message');
+        input.oninput = () => input.removeAttribute('aria-invalid');
+      }
       const value = data.saved[key];
       if (typeof value === 'boolean') {
         input.type = 'checkbox';
@@ -254,7 +326,13 @@
         change[key] = ['radio','checkbox'].includes(input.type) ? input.checked : input.type === 'number' ? input.valueAsNumber : input.value;
         if (change[key] !== data.saved[key]) summary.push(labels[key] + ' → ' + change[key]);
       }
-      if (summary.length) submit(change, 'Entire SQL service · ' + summary.join(', '));
+      if (change.enabled && change.managed && !change.root) {
+        message.textContent = 'Enter a private directory to enable managed storage.';
+        inputs.root.focus();
+      } else if (!change.managed && (change.writes || change.catalog)) {
+        message.textContent = 'Enable Q managed read before granting write or create/drop access.';
+        inputs.managed.focus();
+      } else if (summary.length) submit(change, 'Entire SQL service');
     };
     if (data.operations.length) {
       const recent = element(admin, 'details');
@@ -289,7 +367,7 @@
           if (admin && data.compiled && ['running', 'unconfigured'].includes(data.state)) {
             config = await settings();
             if (data.revision !== undefined && config.saved.revision !== data.revision) throw new Error();
-            controls(config);
+            controls(config, data);
           }
           if (data.state === 'running') list(data, config);
           return;

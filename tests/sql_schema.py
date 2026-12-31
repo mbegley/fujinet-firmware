@@ -46,7 +46,7 @@ def plan(port, op, name='orchard', expected='preview'):
     if expected == 'preview':
         assert result['sql']
         return dict(body, action='apply', ticket=result['ticket'],
-                    confirm=op.get('name', op['table']) if op['kind'].startswith('drop') else '')
+                    confirm=op.get('name', op['table']) if op['kind'].startswith('drop') or op['kind']=='rebuild' else '')
 
 
 def column(name, affinity='INTEGER', **kw):
