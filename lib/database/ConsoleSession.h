@@ -93,6 +93,8 @@ private:
     Clock::time_point _deadline{};
     unsigned _ticks = 0;
     std::array<std::unique_ptr<ResultSnapshot>, 8> _objects{};
+    bool _readingSchema = false, _rolledBack = false;
+    int schemaVersion();
     int _mutation = 0;
     bool _inserted = false;
     int64_t _rowid = 0;

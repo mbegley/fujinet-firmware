@@ -88,3 +88,33 @@ fresh review. Never automatically repeat a request after history eviction.
 Drop is permanent. See the database service notes before recovery.
 
 Run `python3 tests/sql_catalog.py /path/to/on/dist` for catalog checks.
+
+### Table definitions
+
+Select a managed database in SQL Administration to open
+`/sql-schema?db=NAME`. The optional `table` parameter selects a table.
+This page uses the same device password policy as Administration.
+If the device has no password, anyone who can reach it can change tables
+and delete data. The local application access switch does not restrict
+the administrator.
+
+POST JSON to `/api/v1/sql/schema` with the administration headers above
+and at most 2048 bytes. Use a fresh 8–64 character lowercase hexadecimal
+or hyphenated `id` per step. Supply `action`, `name`, `identity` and
+`revision` from the current managed entry and saved settings. Poll
+GET `/api/v1/sql/schema/ID` for completion. A 202 response cannot
+establish whether an operation ran. Only eight recent results are kept
+in memory. After disconnect, eviction or restart, verify the schema.
+
+1. Use `inspect` to load definitions and the schema version.
+2. Send `preview` with `version`, `operation` and empty strings for
+   `ticket`, `confirm` and `confirmation`. Review the generated SQL.
+3. Send `apply` with the same definition and returned ticket within
+   30 seconds. Another preview replaces the ticket. For a drop, set
+   `confirm` to the exact object name. A conflict requires separate
+   consent and the returned `confirmation` token to discard work.
+
+Supported operations create, rename or drop a table, add, rename or drop
+a column, and create or drop an index. The browser sends structured fields.
+See [schema examples](../../tests/sql_schema.py) and
+[worker limits](../database/README.md#direct-schema-changes-on-atari-pc).

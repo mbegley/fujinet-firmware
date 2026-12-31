@@ -866,6 +866,15 @@ select:focus+.focus {
 #sql-admin input, #sql-admin select { min-width:0; max-width:100%; justify-self:start; }
 #sql-admin small { grid-column:2; overflow-wrap:anywhere; }
 #sql-admin fieldset { margin:.8rem 0; min-width:0; }
+#schema label { display:inline-flex; flex-direction:column; margin:.4rem; max-width:95%; vertical-align:top; gap:.3rem; }
+#schema fieldset, #schema details { min-width:0; margin:.8rem 0; padding:.6rem; }
+#schema summary { cursor:pointer; }
+#schema pre { white-space:pre-wrap; overflow-wrap:anywhere; padding:.7rem; border-left:.25rem solid currentColor; }
+#schema #feedback { font-weight:bold; }
+#schema input[type=checkbox] { align-self:start; }
+#sql-databases #schema th:last-child { display:table-cell; }
+#sql-databases #schema tr { display:table-row; }
+#sql-databases #schema table { table-layout:fixed; font-size:.9rem; }
 #sql-message { font-weight:bold; overflow-wrap:anywhere; }
 #sql-warning { border-left: .3rem solid currentColor; padding-left: .6rem; }
 {% endif %}

@@ -5,6 +5,29 @@
 
 using namespace Persistence;
 
+#ifdef __linux__
+#include <sys/stat.h>
+#include <fcntl.h>
+#endif
+
+std::string QuerySave::identity(sqlite3 *db)
+{
+    const char *file = sqlite3_db_filename(db, "main");
+    if (!file)
+        return {};
+#ifdef __linux__
+    struct statx info{};
+    if (statx(AT_FDCWD, file, AT_SYMLINK_NOFOLLOW, STATX_BASIC_STATS | STATX_BTIME, &info) ||
+        !S_ISREG(info.stx_mode))
+        return {};
+    return std::to_string(info.stx_dev_major) + "-" + std::to_string(info.stx_dev_minor) + "-" +
+           std::to_string(info.stx_ino) + "-" + std::to_string(info.stx_btime.tv_sec) + "-" +
+           std::to_string(info.stx_btime.tv_nsec);
+#else
+    return file;
+#endif
+}
+
 int QuerySave::schema(sqlite3 *db)
 {
     auto stmt = prepare(db, "PRAGMA main.schema_version");
@@ -115,6 +138,7 @@ sqlite3_stmt *QuerySave::captureKeys(sqlite3 *db, sqlite3_stmt *original, Result
     result.sources = std::move(sources);
     result.hidden = hidden;
     result.schemaVersion = version;
+    result.fileIdentity = identity(db);
     return stmt.release();
 }
 
@@ -368,7 +392,8 @@ int ReadQuery::save(uint16_t position, size_t budget, const Renderer &render, bo
         rc = execute("BEGIN IMMEDIATE");
         int moved = 0;
         if (rc == SQLITE_OK && (sqlite3_file_control(_connection, "main", SQLITE_FCNTL_HAS_MOVED, &moved) != SQLITE_OK ||
-            moved || QuerySave::schema(_connection) != result.schemaVersion))
+            moved || result.fileIdentity.empty() || QuerySave::identity(_connection) != result.fileIdentity ||
+            QuerySave::schema(_connection) != result.schemaVersion))
             rc = SQLITE_SCHEMA;
         if (rc == SQLITE_OK)
             rc = checkLinks(_connection, result, position);

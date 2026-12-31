@@ -2,6 +2,7 @@
 #ifdef FN_ENABLE_DATABASE
 #include "DatabaseService.h"
 #include <algorithm>
+#include "SqlSchemaRequest.h"
 #endif
 
 #include "compat_string.h"
@@ -47,6 +48,9 @@ struct request
     size_t body_len = 0;
     bool has_query = false;
     bool catalog = false;
+#ifdef FN_ENABLE_DATABASE
+    string schemaId;
+#endif
 };
 
 using handler_fn = fnHttpApi::response (*)(const request &);
@@ -675,6 +679,59 @@ std::optional<SqlChange> parseChange(const request &r, bool catalog)
     return job;
 }
 
+void operationJson(cJSON *item, const SqlOutcome &op)
+{
+    cJSON_AddStringToObject(item, "id", op.id.c_str());
+    cJSON_AddStringToObject(item, "state", op.state.c_str());
+    cJSON_AddStringToObject(item, "confirmation", op.confirmation.c_str());
+    cJSON_AddBoolToObject(item, "discarded", op.discarded);
+    cJSON_AddNumberToObject(item, "connections", op.connections);
+    cJSON_AddNumberToObject(item, "dirty", op.dirty);
+    cJSON_AddNumberToObject(item, "transactions", op.transactions);
+    cJSON_AddNumberToObject(item, "uploads", op.uploads);
+    cJSON_AddNumberToObject(item, "receipts", op.receipts);
+}
+
+fnHttpApi::response h_schema(const request &r)
+{
+    if (r.has_query)
+        return json_error("unexpected query", 400);
+    if (r.m == fnHttpApi::method::POST)
+    {
+        auto job = SqlSchemaRequest::parse(r.body, r.body_len);
+        if (!job)
+            return json_error("invalid schema request", 400);
+        int status = DatabaseMonitor::enqueue(*job);
+        if (status >= 400)
+            return json_error("busy or duplicate ID", status);
+        return {"{\"id\":\"" + job->id + "\"}", status};
+    }
+    if (r.body_len || r.schemaId.size() < 8 || r.schemaId.size() > 64 ||
+        r.schemaId.find_first_not_of("0123456789abcdef-") != string::npos)
+        return json_error("invalid operation", 400);
+    auto info = DatabaseMonitor::current();
+    for (const auto &op : info.outcomes)
+    {
+        if (op.id != r.schemaId)
+            continue;
+        auto result = cJSON_CreateObject();
+        operationJson(result, op);
+        if (op.state == "preview" && op.detail)
+        {
+            cJSON_AddStringToObject(result, "sql", op.detail->c_str());
+            cJSON_AddStringToObject(result, "ticket", op.ticket.c_str());
+        }
+        auto response = from_cjson(result);
+        if (response.status == 200 && op.state == "complete" && op.detail)
+        {
+            response.body.pop_back();
+            response.body += ",\"schema\":" + *op.detail + "}";
+        }
+        return response;
+    }
+    return {"{\"state\":\"pending\"}",202};
+}
+
 fnHttpApi::response h_sql_admin(const request &r)
 {
     if (r.has_query || (r.m == fnHttpApi::method::GET && r.body_len))
@@ -718,15 +775,7 @@ fnHttpApi::response h_sql_admin(const request &r)
     {
         auto *item = cJSON_CreateObject();
         cJSON_AddItemToArray(history, item);
-        cJSON_AddStringToObject(item, "id", op.id.c_str());
-        cJSON_AddStringToObject(item, "state", op.state.c_str());
-        cJSON_AddStringToObject(item, "confirmation", op.confirmation.c_str());
-        cJSON_AddBoolToObject(item, "discarded", op.discarded);
-        cJSON_AddNumberToObject(item, "connections", op.connections);
-        cJSON_AddNumberToObject(item, "dirty", op.dirty);
-        cJSON_AddNumberToObject(item, "transactions", op.transactions);
-        cJSON_AddNumberToObject(item, "uploads", op.uploads);
-        cJSON_AddNumberToObject(item, "receipts", op.receipts);
+        operationJson(item, op);
     }
     return from_cjson(root);
 }
@@ -823,6 +872,8 @@ fnHttpApi::response h_sql(const request &r)
 // Route table. Order only matters for readability; matching is by pattern.
 const route routes[] = {
 #ifdef FN_ENABLE_DATABASE
+    {FN_API_ROOT "/sql/schema", M_POST, h_schema},
+    {FN_API_ROOT "/sql/schema/*", M_GET, h_schema},
     {FN_API_ROOT "/sql/catalog", M_POST, h_sql_admin},
     {FN_API_ROOT "/sql/admin", M_GET | M_POST, h_sql_admin},
 #endif
@@ -914,6 +965,10 @@ fnHttpApi::response fnHttpApi::handle(const std::string &uri, method m, const ch
 
         request r;
         r.m = m;
+#ifdef FN_ENABLE_DATABASE
+        if (rt.fn == h_schema)
+            r.schemaId = capture;
+#endif
         r.catalog = path == FN_API_ROOT "/sql/catalog";
         r.body = body;
         r.body_len = body_len;

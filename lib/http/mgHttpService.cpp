@@ -1715,10 +1715,10 @@ void fnHttpService::cb(struct mg_connection *c, int ev, void *ev_data)
             handler_appkeys(c, hm);
         }
 #ifdef FN_ENABLE_DATABASE
-        else if (mg_match(hm->uri, mg_str("/sql-admin"), NULL))
+        else if (mg_match(hm->uri, mg_str("/sql-admin"), NULL) || mg_match(hm->uri, mg_str("/sql-schema"), NULL))
         {
             if (http_method_is(hm, "GET"))
-                send_file(c, "sql-admin.html");
+                send_file(c, mg_match(hm->uri, mg_str("/sql-schema"), NULL) ? "sql-schema.html" : "sql-admin.html");
             else
                 mg_http_reply(c, 405, "Allow: GET\r\n", "%s", "Method not allowed");
         }

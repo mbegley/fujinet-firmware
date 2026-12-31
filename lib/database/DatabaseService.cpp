@@ -422,7 +422,7 @@ void DatabaseService::run()
         }
         if (_monitor->job && !_pending && _status.state != State::Opening && _status.state != State::Closing)
         {
-            _changing = true;
+            _changing = _monitor->job->action != "inspect";
             auto job = *_monitor->job;
             SqlOutcome outcome;
             outcome.id = job.id;

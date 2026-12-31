@@ -247,3 +247,31 @@ build in $W/ON and Bash. It injects errors only in the test executable.
 g++ -std=c++20 -Ilib/database -Iinclude -Ilib/sqlite tests/SqlRecoveryTests.cpp "$W/ON/lib/database/libfuji_database.a" "$W/ON/lib/sqlite/libfuji_sqlite.a" -Wl,--wrap={fsync,rename,renameat2,unlink,unlinkat,write,statx,sqlite3_exec} -o "$W/recovery"
 "$W/recovery"
 ```
+
+### Direct schema changes on Atari PC
+
+The administration worker inspects one managed database at a time. It uses
+read-only SQLite metadata queries and never samples application rows.
+Ordinary objects named with the `pragma_` prefix could shadow SQLite's
+metadata functions, so those databases are unavailable here. Inspection
+accepts main files up to 8 MiB and returns at most 64 KiB of detail.
+Virtual tables, views, triggers, generated columns and expression or
+partial indexes can prevent editing. Dependencies can also prevent a
+rename or drop. Remove independent named indexes before dropping a table.
+
+Preview prepares one generated statement. Apply rechecks file identity,
+schema version, metadata and dependencies under BEGIN IMMEDIATE. Foreign
+keys are enabled and checked before commit. Input files over 1 MiB are
+ineligible for changes. SQLite gets a 512-page ceiling, a 16 KiB page
+size limit for apply, and progress checks at 100-instruction intervals
+with a 250 ms budget. Blocking storage calls may take longer. A failed
+constraint or interrupted operation rolls back. For an uncertain outcome,
+inspect the actual schema before attempting another change.
+
+Clean materialized results stay readable. Save checks source identity
+and schema generation, and console results from rolled-back transactions
+can lose save eligibility. Query again to edit current data. Resolve
+unconfirmed writes before administration. Forcing a conflict discards
+affected edits and uploads and rolls back affected transactions even if
+the schema change subsequently fails. Schedule changes between client
+operations because other databases share the worker and admission fence.

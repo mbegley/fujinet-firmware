@@ -71,7 +71,10 @@
     for (const db of data.databases) {
       const tr = rows.insertRow();
       const name = tr.insertCell();
-      name.textContent = db.name;
+      if (config && db.kind === 'managed') {
+        const link = element(name, 'a', db.name);
+        link.href = '/sql-schema?db=' + encodeURIComponent(db.name);
+      } else name.textContent = db.name;
       if (db.kind !== 'managed') element(name, 'small', admin ? (db.kind === 'legacy' ? 'Legacy demo' : 'Configured alias') : ' · alias');
       const level = {'fixed-read': 'RO', 'read-only': 'RO', 'confirmed-write': 'R/W',
         'console-only': data.consoleWrites && db.policy !== 'read' ? 'R/W' : 'RO'};

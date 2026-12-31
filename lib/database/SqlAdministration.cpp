@@ -1,5 +1,6 @@
 #include "DatabaseService.h"
 #include <algorithm>
+#include "Schema.h"
 
 using Access = SqlSettings::Access;
 
@@ -51,7 +52,8 @@ void DatabaseService::administer(const SqlChange &job, SqlOutcome &out)
     auto next = job.settings;
     next.rules = _store.saved.rules;
     const auto &old = _store.active;
-    const bool lifecycle = !job.action.empty();
+    const bool schema = job.action == "inspect" || job.action == "preview" || job.action == "apply";
+    const bool lifecycle = !schema && !job.action.empty();
     auto eligible = [&] {
         auto fresh = describe();
         if (!fresh.lifecycle)
@@ -69,12 +71,42 @@ void DatabaseService::administer(const SqlChange &job, SqlOutcome &out)
         }
         return job.destination.empty() || catalog.available(job.destination, true, job.action == "rename");
     };
-    if (lifecycle)
+    if (schema || lifecycle)
     {
         if (!eligible())
         {
             out.state = "unavailable";
             return;
+        }
+        if (schema)
+        {
+            if (job.action == "inspect")
+            {
+                std::string unused;
+                Schema::run(old, job, out, Schema::Stage::Inspect, unused);
+                return;
+            }
+            if (job.action == "preview")
+            {
+                _schemaPlan = {};
+                Schema::run(old, job, out, Schema::Stage::Preview, _schemaStamp);
+                if (out.state == "preview")
+                {
+                    uint64_t token{};
+                    sqlite3_randomness(sizeof(token), &token);
+                    out.ticket = std::to_string(token);
+                    _schemaPlan = job;
+                    _schemaPlan.action = "apply";
+                    _schemaPlan.ticket = out.ticket;
+                    _schemaExpiry = Clock::now() + std::chrono::seconds(30);
+                }
+                return;
+            }
+            auto input = job;
+            input.id = _schemaPlan.id;
+            input.confirmation.clear();
+            if (input != _schemaPlan || Clock::now() >= _schemaExpiry)
+                return;
         }
         next = _store.saved;
     }
@@ -99,7 +131,7 @@ void DatabaseService::administer(const SqlChange &job, SqlOutcome &out)
     bool drain = old.enabled && !desired.enabled;
     bool rootChange = old.enabled && desired.root != old.root;
     auto restriction = [&](const std::string &name) {
-        if (lifecycle)
+        if (schema || lifecycle)
             return !job.name.empty() && name == job.name ? Access::Disabled : Access::Write;
         if (drain)
             return Access::Disabled;
@@ -114,7 +146,7 @@ void DatabaseService::administer(const SqlChange &job, SqlOutcome &out)
         return std::min(desired.access(name), desired.writes ? Access::Write : Access::Read);
     };
     auto consoleAccess = [&](const std::string &name) {
-        if (lifecycle)
+        if (schema || lifecycle)
             return !job.name.empty() && name == job.name ? Access::Disabled : Access::Write;
         if (drain || (rootChange && name != "demo"))
             return Access::Disabled;
@@ -185,9 +217,15 @@ void DatabaseService::administer(const SqlChange &job, SqlOutcome &out)
     }
     if (!job.name.empty() && old.identity(job.name) != job.identity)
         return;
-    if (lifecycle && !eligible())
+    if ((lifecycle || schema) && !eligible())
         return;
-    if (!lifecycle)
+    if (schema)
+    {
+        _schemaPlan = {};
+        _preview = {};
+        out.discarded = conflict;
+    }
+    else if (!lifecycle)
     {
         auto result = _store.persist(next);
         if (result != SqlStore::Result::Saved)
@@ -209,7 +247,8 @@ void DatabaseService::administer(const SqlChange &job, SqlOutcome &out)
     if (_query)
     {
         auto &q = *_query;
-        q.configure({desired.managed, desired.catalog, desired.writes});
+        if (!schema)
+            q.configure({desired.managed, desired.catalog, desired.writes});
         q._cleanMinutes = desired.idle;
         q._uploadMinutes = desired.upload;
         q._limits.rows = desired.rows;
@@ -217,6 +256,8 @@ void DatabaseService::administer(const SqlChange &job, SqlOutcome &out)
         for (auto &ch : q._channels)
         {
             if (!ch.open)
+                continue;
+            if (schema && (!affected(ch) || !(ch.dirty() || staged(ch) || ch.query.transaction())))
                 continue;
             auto limits = q._limits;
             if (!ch.binaryEnabled)
@@ -258,6 +299,12 @@ void DatabaseService::administer(const SqlChange &job, SqlOutcome &out)
         {
             if (!item)
                 continue;
+            if (schema && item->transactional && item->database == job.name)
+                item->schemaVersion = -1;
+            if (schema && std::none_of(item->edits.begin(), item->edits.end(), [](const auto &entry) {
+                    return !entry.second.pending.empty();
+                }))
+                continue;
             auto level = consoleAccess(item->database);
             if (level == Access::Disabled)
                 item.reset();
@@ -269,7 +316,7 @@ void DatabaseService::administer(const SqlChange &job, SqlOutcome &out)
             }
         }
         auto level = consoleAccess(c._database);
-        if (level != Access::Write)
+        if (level != Access::Write && (!schema || (c._db && !sqlite3_get_autocommit(c._db))))
         {
             c._restricted = true;
             if (c._db && (level == Access::Disabled || !sqlite3_get_autocommit(c._db)))
@@ -284,6 +331,16 @@ void DatabaseService::administer(const SqlChange &job, SqlOutcome &out)
                 c._database.clear();
             }
         }
+    }
+    if (schema)
+    {
+        if (_store.damaged)
+            out.state = "uncertain";
+        else
+            Schema::run(old, job, out, Schema::Stage::Apply, _schemaStamp);
+        if (out.state == "uncertain")
+            _store.damaged = true;
+        return;
     }
     if (lifecycle)
     {

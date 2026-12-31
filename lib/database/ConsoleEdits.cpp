@@ -1,6 +1,7 @@
 #include "ConsoleSession.h"
 #include "ResultSnapshot.h"
 #include "Persistence.h"
+#include "QuerySave.h"
 #include <algorithm>
 
 using namespace Persistence;
@@ -47,6 +48,14 @@ using Source = ResultSnapshot::Source;
 
 }
 
+int ConsoleSession::schemaVersion()
+{
+    _readingSchema = true;
+    int version = QuerySave::schema(_db);
+    _readingSchema = false;
+    return version;
+}
+
 sqlite3_stmt *ConsoleSession::withKey(sqlite3_stmt *stmt, ResultSnapshot &r, Bytes params)
 {
     std::string_view sql(sqlite3_sql(stmt)), rest = sql;
@@ -82,6 +91,9 @@ sqlite3_stmt *ConsoleSession::withKey(sqlite3_stmt *stmt, ResultSnapshot &r, Byt
     if (!keyed || sqlite3_column_count(keyed.get()) != static_cast<int>(r.columns + sources.size()) ||
         bind(keyed.get(), params) != SQLITE_OK)
         return nullptr;
+    r.schemaVersion = schemaVersion();
+    r.transactional = !sqlite3_get_autocommit(_db);
+    r.fileIdentity = QuerySave::identity(_db);
     r.sources = std::move(sources);
     return keyed.release();
 }
@@ -327,12 +339,20 @@ void ConsoleSession::save(ResultSnapshot &r, uint16_t position)
     int rc = sqlite3_exec(_db, "BEGIN IMMEDIATE", nullptr, nullptr, nullptr);
     if (rc != SQLITE_OK)
         return sqlError(rc);
-    rc = saveRows(r, position, staged, bytes, count);
+    int moved = 0;
+    if (r.schemaVersion < 0 || r.fileIdentity.empty() || QuerySave::identity(_db) != r.fileIdentity ||
+        sqlite3_file_control(_db, "main", SQLITE_FCNTL_HAS_MOVED, &moved) != SQLITE_OK ||
+        moved || schemaVersion() != r.schemaVersion)
+        rc = SQLITE_SCHEMA;
+    else
+        rc = saveRows(r, position, staged, bytes, count);
     if (rc == SQLITE_OK)
         rc = sqlite3_exec(_db, "COMMIT", nullptr, nullptr, nullptr);
     if (rc != SQLITE_OK)
     {
-        if (rc == SQLITE_NOTFOUND)
+        if (rc == SQLITE_SCHEMA)
+            fail(Error::Object, "Database or schema changed. Requery");
+        else if (rc == SQLITE_NOTFOUND)
             fail(Error::Object, "Row changed or missing. Requery");
         else if (rc == conflictingEdits)
             fail(Error::Object, "Conflicting edits to shared field");

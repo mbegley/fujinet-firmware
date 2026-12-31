@@ -165,7 +165,19 @@ void ConsoleSession::process()
     else if (!handle && (op == 'C' || op == 'U' || op == 'K' || op == 'H'))
         manage(op, text(body));
     else if (op == 'X' && !handle)
+    {
+        _rolledBack = false;
         execute(body);
+        // A rolled-back schema cookie can be reused by an identical CREATE.
+        for (auto &item : _objects)
+            if (item && item->transactional && item->database == _database)
+            {
+                if (_rolledBack)
+                    item->schemaVersion = -1;
+                if (!_db || sqlite3_get_autocommit(_db))
+                    item->transactional = false;
+            }
+    }
     else
         navigate(op, handle, body);
     _outcome.length = static_cast<uint16_t>(_output.size());
@@ -268,6 +280,8 @@ int ConsoleSession::authorize(void *context, int action, const char *a, const ch
     auto &self = *static_cast<ConsoleSession *>(context);
     if (schema && std::string_view(schema) != "main" && action != SQLITE_READ && action != SQLITE_UPDATE)
         return SQLITE_DENY;
+    if (action == SQLITE_SAVEPOINT && a && !sqlite3_stricmp(a, "ROLLBACK"))
+        self._rolledBack = true;
     switch (action)
     {
     case SQLITE_INSERT:
@@ -299,6 +313,8 @@ int ConsoleSession::authorize(void *context, int action, const char *a, const ch
         return b && sqlite3_stricmp(b, "load_extension") && sqlite3_stricmp(b, "writefile") &&
             sqlite3_stricmp(b, "readfile") ? SQLITE_OK : SQLITE_DENY;
     case SQLITE_PRAGMA:
+        if (self._readingSchema && a && !b && !sqlite3_stricmp(a, "schema_version"))
+            return SQLITE_OK;
         return a && (!sqlite3_stricmp(a, "table_info") || !sqlite3_stricmp(a, "index_list") ||
                      (!b && !sqlite3_stricmp(a, "user_version"))) ? SQLITE_OK : SQLITE_DENY;
     default:
@@ -341,6 +357,9 @@ int ConsoleSession::connect()
     sqlite3_limit(_db, SQLITE_LIMIT_VARIABLE_NUMBER, 16);
     sqlite3_limit(_db, SQLITE_LIMIT_EXPR_DEPTH, 64);
     sqlite3_limit(_db, SQLITE_LIMIT_ATTACHED, 0);
+    sqlite3_rollback_hook(_db, [](void *ctx) {
+        static_cast<ConsoleSession *>(ctx)->_rolledBack = true;
+    }, this);
     sqlite3_update_hook(_db, [](void *ctx, int op, const char *, const char *, sqlite3_int64 id) {
         auto &self = *static_cast<ConsoleSession *>(ctx);
         if (op == SQLITE_INSERT)

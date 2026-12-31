@@ -97,7 +97,9 @@ def authenticate(port):
     request(port, '/', status=303, accept='text/html')
     request(port, '/sql-admin', status=303, accept='text/html')
     request(port, SQL+'/catalog', 'POST', status=401)
-    for path in (SQL, SQL+'/', '/sql-admin', '/file?sql-admin.html', '/api/v1/sql/catalog', '/index.html', '/file?index.html'):
+    request(port, SQL+'/schema', 'POST', status=401)
+    for path in (SQL, SQL+'/', '/sql-admin', '/file?sql-admin.html', '/sql-schema?db=orchard',
+                 '/file?sql-schema.html', SQL+'/schema/12345678', '/api/v1/sql/catalog', '/index.html', '/file?index.html'):
         request(port, path, status=401)
     request(port, cookie='fnsession=invalid', status=401)
     token = login(first)
@@ -106,6 +108,8 @@ def authenticate(port):
     change(first, second, token)
     request(port, cookie=token, status=401)
     request(port, '/sql-admin', cookie=token, status=401)
+    request(port, '/sql-schema', cookie=token, status=401)
+    request(port, SQL+'/schema', 'POST', cookie=token, status=401)
     request(port, SQL+'/catalog', 'POST', cookie=token, status=401)
     token = login(second)
     request(port, '/logout', 'POST', token, status=303)
@@ -214,6 +218,6 @@ if __name__ == '__main__':
                     page = request(port, '/')[0]
                     assert b'id="sql-databases"' in page and b'<%FN_PASSWORD_SET%>' not in page
                     print('served page sha256', hashlib.sha256(page).hexdigest(), flush=True)
-                    for asset in ('js/sql.js', 'css/core.css'):
+                    for asset in ('js/sql.js', 'css/core.css', 'js/schema.js'):
                         assert request(port, '/' + asset)[0] == (Path(dist)/'data/www'/asset).read_bytes()
                     subprocess.run(['node', Path(__file__).with_name('sql_browser.cjs'), str(port), mode], check=True)

@@ -31,6 +31,8 @@ public:
         std::vector<int64_t> keys;
     };
     std::vector<Source> sources;
+    std::string fileIdentity;
+    bool transactional = false;
     int schemaVersion = -1;
     unsigned hidden = 0;
     std::vector<int64_t> links;

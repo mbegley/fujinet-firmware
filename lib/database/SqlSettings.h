@@ -1,6 +1,7 @@
 #pragma once
 
 #include <map>
+#include <memory>
 #include <string>
 #include <vector>
 #include <cstdint>
@@ -46,12 +47,16 @@ struct SqlChange
     SqlSettings settings;
     std::string id, name, identity, confirmation, action, destination;
     SqlSettings::Access access{};
+    std::string ddl, table, object, ticket, target;
+    unsigned version = 0;
     bool operator==(const SqlChange &) const = default;
 };
 
 struct SqlOutcome
 {
     std::string id, state, confirmation;
+    std::shared_ptr<const std::string> detail;
+    std::string ticket;
     unsigned connections = 0, dirty = 0, transactions = 0, uploads = 0, receipts = 0;
     bool discarded = false;
     bool destructive() const { return dirty || transactions || uploads; }
