@@ -1,3 +1,6 @@
+#ifdef FN_REBUILD_TEST
+#include "SqlRebuild.h"
+#endif
 #include "DatabaseService.h"
 #include <algorithm>
 #include "Schema.h"
@@ -52,7 +55,11 @@ void DatabaseService::administer(const SqlChange &job, SqlOutcome &out)
     auto next = job.settings;
     next.rules = _store.saved.rules;
     const auto &old = _store.active;
-    const bool schema = job.action == "inspect" || job.action == "preview" || job.action == "apply";
+    const bool schema =
+#ifdef FN_REBUILD_TEST
+        job.action == "rebuild" ||
+#endif
+        job.action == "inspect" || job.action == "preview" || job.action == "apply";
     const bool lifecycle = !schema && !job.action.empty();
     auto eligible = [&] {
         auto fresh = describe();
@@ -78,6 +85,16 @@ void DatabaseService::administer(const SqlChange &job, SqlOutcome &out)
             out.state = "unavailable";
             return;
         }
+#ifdef FN_REBUILD_TEST
+        if (job.action == "rebuild")
+        {
+            SqlRebuild::run(old, job, out, {});
+            if (out.state != "eligible")
+                return;
+            out.state = "stale";
+        }
+        else
+#endif
         if (schema)
         {
             if (job.action == "inspect")
@@ -336,6 +353,26 @@ void DatabaseService::administer(const SqlChange &job, SqlOutcome &out)
     {
         if (_store.damaged)
             out.state = "uncertain";
+#ifdef FN_REBUILD_TEST
+        else if (job.action == "rebuild")
+        {
+            SqlRebuild::reserved = job.name;
+            auto yield = [&]() {
+                std::unique_lock lock(_mutex);
+                _changing = false;
+                if (!_stop && std::getenv("SQL_REBUILD_TEST_PACE"))
+                    _changed.wait_for(lock, std::chrono::milliseconds(5));
+                if (!_stop)
+                    serviceClients(lock);
+                if (_stop)
+                    SqlRebuild::cancel(job.id);
+            };
+            SqlRebuild::run(old, job, out, yield);
+            SqlRebuild::reserved = {};
+            std::lock_guard lock(_mutex);
+            _changing = true;
+        }
+#endif
         else
             Schema::run(old, job, out, Schema::Stage::Apply, _schemaStamp);
         if (out.state == "uncertain")

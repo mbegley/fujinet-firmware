@@ -1,3 +1,6 @@
+#ifdef FN_REBUILD_TEST
+#include "SqlRebuild.h"
+#endif
 #include "DatabaseService.h"
 #include <algorithm>
 #include <atomic>
@@ -435,6 +438,10 @@ void DatabaseService::run()
             lock.lock();
             _blocked = _store.blocked || _store.damaged;
             _changing = false;
+#ifdef FN_REBUILD_TEST
+            if (job.action == "rebuild")
+                SqlRebuild::finish(outcome);
+#endif
             _monitor->history.emplace_back(std::move(job), std::move(outcome));
             if (_monitor->history.size() > 8)
                 _monitor->history.pop_front();
@@ -617,6 +624,10 @@ int DatabaseMonitor::enqueue(SqlChange change)
             return item.first == change ? 200 : 409;
     if (monitor->job)
         return *monitor->job == change ? 202 : 409;
+#ifdef FN_REBUILD_TEST
+    if (change.action == "rebuild" && SqlRebuild::queue(change.id) != SqlRebuild::Admission::Accepted)
+        return 409;
+#endif
     monitor->job = std::move(change);
     monitor->submitted = std::chrono::steady_clock::now();
     monitor->changed.notify_one();

@@ -1,3 +1,6 @@
+#ifdef FN_REBUILD_TEST
+#include "SqlRebuild.h"
+#endif
 #include "ConsoleSession.h"
 #include "ResultSnapshot.h"
 #include <algorithm>
@@ -157,6 +160,11 @@ void ConsoleSession::process()
     auto body = frame.subspan(13);
     if (_cancel)
         fail(Error::Interrupted, "Cancelled", SQLITE_INTERRUPT);
+#ifdef FN_REBUILD_TEST
+    else if (!SqlRebuild::reserved.empty() &&
+             (op == 'C' || op == 'K' || op == 'U' || (op == 'X' && _database == SqlRebuild::reserved)))
+        fail(Error::Request, "Schema maintenance");
+#endif
     else if (op == 'Z' && !handle && body.empty())
     {
         clear();
@@ -228,6 +236,10 @@ void ConsoleSession::navigate(char op, uint16_t handle, Bytes body)
         return fail(Error::Object, "Unknown result");
     auto &result = **slot;
     describe(result);
+#ifdef FN_REBUILD_TEST
+    if (!SqlRebuild::reserved.empty() && result.database == SqlRebuild::reserved && (op == 'W' || op == 'V'))
+        return fail(Error::Request, "Schema maintenance");
+#endif
     if (_policy && _policy->access(result.database) == SqlSettings::Access::Disabled)
         return fail(Error::Object, "Database changed. Reopen");
     if ((op == 'W' || op == 'V') && (_restricted ||

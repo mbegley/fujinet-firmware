@@ -275,3 +275,28 @@ unconfirmed writes before administration. Forcing a conflict discards
 affected edits and uploads and rolls back affected transactions even if
 the schema change subsequently fails. Schedule changes between client
 operations because other databases share the worker and admission fence.
+
+### Testing a bounded table rebuild
+
+Production builds have no rebuild command. The Linux test executable
+can require an existing nullable column on a narrowly supported table.
+It uses the same worker, administration mailbox and conflict checks.
+The fixture accepts only a dedicated managed database with one canonical
+rowid table, up to eight columns, an optional INTEGER primary key and
+at most one supported single-column index. It refuses unsupported clauses,
+NULL in the target column and data that cannot be copied exactly.
+
+From the repository root, use a Debug Atari PC ON build created with
+the Unix Makefiles generator and a new, empty output directory.
+
+```sh
+bash tests/sql_rebuild_build.sh "$build" "$scratch"
+python3 -B tests/sql_rebuild.py "$scratch"
+```
+
+The separate test link includes a local controller and fault injection.
+Use disposable fixtures only. The proof copies and verifies 16 rows per
+batch under BEGIN IMMEDIATE. The limits are 4096 rows without an explicit
+index or 512 with one, 4096 logical bytes per row including rowid, and
+256 KiB of input with 4096-byte pages. Other clients can progress between
+batches. A synchronous commit or a stalled device can still delay them.
