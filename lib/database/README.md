@@ -330,3 +330,42 @@ batch under BEGIN IMMEDIATE. The limits are 4096 rows without an explicit
 index or 512 with one, 4096 logical bytes per row including rowid, and
 256 KiB of input with 4096-byte pages. Other clients can progress between
 batches. A synchronous commit or a stalled device can still delay them.
+
+### CSV reader and value rules on Atari PC
+
+The enabled build includes a library and a standalone CTest named
+`csv_tests`. These helpers have no HTTP routes or database write access.
+
+Feed `Csv::Reader` byte chunks, check every returned error and call
+`finish()` only at verified EOF. The synchronous callback borrows one
+row until it returns. Copy any values needed later. Offsets count source
+bytes from zero. Lines and records start at one. For a parse error use
+`position()` for the detection point. UTF-8 validation happens at field
+boundaries. Treat all earlier rows as provisional until finish succeeds.
+
+Choose UTF-8, Windows-1252 or Latin-1 explicitly. Only an initial UTF-8
+BOM is skipped. The delimiter is tab or printable ASCII except double
+quote. Quotes must enclose a whole field. Double a quote to escape it.
+CR, LF and CRLF end records outside quotes and are preserved inside.
+A blank line yields one empty field. A trailing delimiter adds an empty
+field. Empty input has no records. Reject NUL, malformed text, undefined
+Windows-1252 bytes, quote errors and inconsistent widths. The reader
+limits input to 16 MiB, records to 16 KiB (excluding their terminator),
+fields to 4096 payload bytes before and after decoding, and width to 16.
+
+`Import::Sample` optionally consumes a header. Its ten-row preview caps
+cells at 80 UTF-8 bytes. It suggests types from up to 100 data records.
+Pass the same unquoted NULL tokens to sampling and conversion. A sample
+does not validate later rows. Check every field using the approved rule.
+
+`Import::convert` applies exact unquoted NULL tokens (default empty),
+optional ASCII whitespace trim and ASCII case change, then optional
+exact NULL mappings including quoted values. Each list allows eight
+tokens of up to 64 bytes. Other text stays intact. Integers use signed
+decimal without padding, plus sign or negative zero unless explicit
+padding normalization allows leading zeros and negative zero. REAL
+accepts a decimal point or exponent and finite binary64 precision.
+Integer spellings must be exactly representable. Decimal comma mode
+rejects periods. Dates require DD/MM/YYYY or MM/DD/YYYY and emit ISO
+text. Boolean pairs are lowercase yes/no or true/false after any case
+change. Invalid conversions return a typed error.

@@ -2790,6 +2790,11 @@ if(FUJINET_TARGET STREQUAL "LYNX" AND NOT WIN32)
 endif()
 
 if(TARGET fuji_database)
+    add_executable(csv_tests CsvTests.cpp)
+    target_link_libraries(csv_tests PRIVATE fuji_database)
+    add_test(NAME csv_tests COMMAND csv_tests)
+    set_tests_properties(csv_tests PROPERTIES TIMEOUT 30)
+
     add_executable(database_tests DatabaseTests.cpp ConsoleTests.cpp)
     target_include_directories(database_tests PRIVATE ${CMAKE_SOURCE_DIR}/components_pc)
     target_link_libraries(database_tests PRIVATE fuji_database)
