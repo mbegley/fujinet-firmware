@@ -17,6 +17,14 @@ DatabaseService::DatabaseService(const char *path, std::unique_ptr<ConsoleSessio
 {
 }
 
+// Invalidate staged input on settings admission, including a later rejected change.
+static std::atomic<uint64_t> storageEpoch{};
+
+uint64_t DatabaseMonitor::transferEpoch()
+{
+    return storageEpoch.load();
+}
+
 DatabaseService::~DatabaseService()
 {
     shutdown();
@@ -27,6 +35,7 @@ void DatabaseService::shutdown()
     {
         std::lock_guard lock(_mutex);
         _stop = true;
+        ++storageEpoch;
         if (_monitor->job && _monitor->job->object=="rebuild")
             TableRebuild::cancel(_monitor->job->id);
         _monitor->result = {};
@@ -531,17 +540,19 @@ void DatabaseService::registerMonitor()
     registeredMonitor.store(_monitor);
 }
 
-DatabaseMonitor::Snapshot DatabaseMonitor::current()
+DatabaseMonitor::Snapshot DatabaseMonitor::current(bool transfer)
 {
     auto monitor = registeredMonitor.load().lock();
-    return monitor ? monitor->request() : Snapshot{};
+    return monitor ? monitor->request(transfer) : Snapshot{};
 }
 
-DatabaseMonitor::Snapshot DatabaseMonitor::request()
+DatabaseMonitor::Snapshot DatabaseMonitor::request(bool transfer)
 {
     std::unique_lock lock(mutex, std::try_to_lock);
     if (lock.owns_lock())
     {
+        if (transfer && job && job->action.empty())
+            return {};
         if (result.state == State::Stopped)
             return result;
         if ((result.state == State::Running || published != std::chrono::steady_clock::time_point{}) && std::chrono::steady_clock::now() - published < std::chrono::seconds(1))
@@ -635,6 +646,8 @@ int DatabaseMonitor::enqueue(SqlChange change)
 #endif
     if (change.object=="rebuild" && TableRebuild::queue(change.id)!=TableRebuild::Admission::Accepted)
         return 409;
+    if (change.action.empty())
+        ++storageEpoch;
     monitor->job = std::move(change);
     monitor->submitted = std::chrono::steady_clock::now();
     monitor->changed.notify_one();

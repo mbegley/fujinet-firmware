@@ -141,6 +141,218 @@
     return node;
   }
 
+  function csvPreview(parent) {
+    const box = element(parent,'fieldset');
+    box.className = 'csv-preview';
+    element(box,'legend','CSV preview');
+    element(box,'p','Preview only — database import is not yet available. Choose a file up to 16 MiB.');
+    const field = (title,tag='input') => element(element(box,'label',title+' '),tag);
+    const file = field('CSV file');
+    file.type = 'file';
+    const upload = element(box,'button','Upload for preview');
+    const release = element(box,'button','Cancel / release');
+    const progress = element(box,'progress');
+    progress.setAttribute('aria-label','Bytes received');
+    progress.value = 0;
+    const message = element(box,'p');
+    message.setAttribute('role','status');
+    const choice = (name,items) => {
+      const select = field(name,'select');
+      for (const [label,value] of items) element(select,'option',label).value = value;
+      return select;
+    };
+    const encoding = choice('Encoding',[['UTF-8','utf8'],['Latin-1','latin1'],['Windows-1252','cp1252']]);
+    const delimiter = choice('Separator',[['Suggest','auto'],['Comma',','],['Tab','\t'],['Semicolon',';'],['Pipe','|'],['Custom','custom']]);
+    const custom = field('Custom ASCII separator');
+    custom.maxLength = 1;
+    custom.disabled = true;
+    const header = field('First row contains headings');
+    header.type = 'checkbox';
+    header.checked = true;
+    const empty = field('Unquoted empty means NULL');
+    empty.type = 'checkbox';
+    empty.checked = true;
+    const token = field('Additional unquoted NULL token');
+    token.maxLength = 32;
+    const preview = element(box,'button','Preview');
+    const output = element(box,'div');
+    element(box,'small','Releases after 5 idle minutes or 30 minutes total. Release before leaving. Reloading requires reselecting the file.');
+    let id = '', generation = 0;
+    upload.disabled = release.disabled = preview.disabled = true;
+    file.onchange = () => {
+      const selected = file.files[0];
+      upload.disabled = !selected || !selected.size || selected.size > 16777216 ||
+        new TextEncoder().encode(selected.name).length > 128;
+      message.textContent = upload.disabled ? 'Choose a nonempty file up to 16 MiB with a name up to 128 bytes.' :
+        selected.name+' · '+selected.size+' bytes';
+    };
+    const options = [encoding,delimiter,custom,header,empty,token];
+    for (const node of options) node.oninput = () => {
+      custom.disabled = delimiter.value !== 'custom';
+      output.replaceChildren();
+    };
+
+    function render(result) {
+      output.replaceChildren();
+      const sep = result.delimiter==='\t' ? 'tab' : '“'+result.delimiter+'”';
+      element(output,'p','Separator '+sep+(result.ambiguous ? ' · ambiguous, please confirm manually.' : ''));
+      if (result.error) element(output,'p','Incomplete CSV scan · '+result.error+' at record '+result.record+
+        ', line '+result.line+', byte offset '+result.offset+'.');
+      else element(output,'p',result.records ? result.records+(result.records===1?' data row':' data rows')+' scanned for CSV structure.' : 'No data rows.');
+      element(output,'p','Suggestions use '+result.sampled+(result.sampled===1?' data row.':' data rows.')+' This does not validate a database import.');
+      if (!result.columns.length) return;
+      const scroll = element(output,'div');
+      scroll.tabIndex = 0;
+      scroll.className = 'csv-scroll';
+      const table = element(scroll,'table');
+      element(table,'caption','Showing '+result.rows.length+(result.rows.length===1?' row':' rows')+' · … marks truncated cells');
+      const heads = element(element(table,'thead'),'tr');
+      result.columns.forEach((column,index) => {
+        const th = element(heads,'th','#'+(index+1)+' '+(column.original ?? ''));
+        element(th,'div','Suggested '+column.name+' · '+column.type);
+      });
+      const body = element(table,'tbody');
+      for (const row of result.rows) {
+        const tr = element(body,'tr');
+        for (const cell of row) {
+          const td = element(tr,'td');
+          if (cell.null) element(td,'em','NULL');
+          else td.textContent = (cell.quoted ? '"'+cell.text+'"' : cell.text || '(empty)')+(cell.truncated?'…':'');
+        }
+      }
+    }
+
+    async function send(op,body={},offset,attempt=0) {
+      const headers = {'X-FujiNet-SQL':'1',Accept:'application/json'};
+      if (id) headers['X-FujiNet-Upload'] = id;
+      const init = {mode:'same-origin',cache:'no-store',headers,keepalive:op==='cancel'};
+      if (op!=='status') {
+        init.method = 'POST';
+        headers['Content-Type'] = op==='chunk' ? 'application/octet-stream' : 'application/json';
+        if (op==='chunk') headers['X-FujiNet-Offset'] = offset;
+        init.body = op==='chunk' ? body : JSON.stringify(body);
+      }
+      const reply = await fetch('/api/v1/sql/transfer/'+op,init);
+      if (op==='begin' && reply.status===503 && attempt<8) {
+        const status = await reply.json();
+        if (status.admitted===false && status.reason==='busy') {
+          await new Promise(resolve=>setTimeout(resolve,100));
+          if (!box.isConnected) throw new Error('Page changed.');
+          return send(op,body,offset,attempt+1);
+        }
+      }
+      if (!reply.ok) throw new Error(({401:'Session expired. Sign in again.',409:'Transfer busy or out of sequence.',
+        410:'Expired. Reselect the file.',503:'Storage unavailable or busy. Check storage and retry.',
+        400:'Check the file name, separator and NULL token.'})[reply.status] || 'Request failed ('+reply.status+').');
+      return reply.json();
+    }
+    async function waitFor(expected,current) {
+      while (current===generation) {
+        const state = await send('status');
+        if (current!==generation) break;
+        if (state.phase===expected) return state;
+        if (['failed','expired','cancelled'].includes(state.phase))
+          throw new Error('Transfer '+state.phase+' '+state.reason+'. Release and reselect.');
+        await new Promise(resolve=>setTimeout(resolve,40));
+      }
+      throw new Error('Cancelled');
+    }
+    const leave = () => {
+      ++generation;
+      output.replaceChildren();
+      if (id) send('cancel').catch(()=>{});
+      id = '';
+    };
+    window.addEventListener('pagehide',leave,{once:true});
+    box.retire = () => {
+      window.removeEventListener('pagehide',leave);
+      leave();
+    };
+    upload.onclick = async () => {
+      const current = ++generation;
+      const selected = file.files[0];
+      upload.disabled = file.disabled = true;
+      progress.max = selected.size;
+      try {
+        if (current!==generation) return;
+        id = (await send('begin',{name:selected.name,size:selected.size})).id;
+        if (current!==generation) {
+          await send('cancel');
+          return;
+        }
+        release.disabled = false;
+        await waitFor('receiving',current);
+        for (let offset=0; offset<selected.size;) {
+          const end = Math.min(selected.size,offset+4096);
+          const chunk = selected.slice(offset,end);
+          try {
+            await send('chunk',chunk,offset);
+          } catch (error) {
+            if (!(error instanceof TypeError) || current!==generation) throw error;
+            const stored = await waitFor('receiving',current);
+            if (stored.received===offset) await send('chunk',chunk,offset);
+            else if (stored.received!==end) throw error;
+          }
+          const state = await waitFor('receiving',current);
+          if (state.received!==end) throw new Error('Unexpected offset. Release and reselect.');
+          offset = progress.value = state.received;
+          message.textContent = selected.name+' · '+offset+' / '+selected.size+' bytes received';
+        }
+        await send('finalize');
+        await waitFor('ready',current);
+        message.textContent = selected.name+' · finalized. Review options and press Preview.';
+        preview.disabled = false;
+      } catch (error) {
+        if (current===generation) message.textContent = error.message+' Check storage or wait for expiry.';
+        if (!id) file.disabled = upload.disabled = false;
+      }
+    };
+    preview.onclick = async () => {
+      const current = ++generation;
+      preview.disabled = true;
+      options.forEach(node=>node.disabled=true);
+      output.replaceChildren();
+      message.textContent = 'Checking CSV…';
+      try {
+        await send('preview',{encoding:encoding.value,header:header.checked,
+          delimiter:delimiter.value==='custom'?custom.value:delimiter.value,
+          nullTokens:[...(empty.checked?['']:[]),...(token.value?[token.value]:[])]});
+        const state = await waitFor('result',current);
+        render(state.result);
+        message.textContent = file.files[0].name+' · preview only';
+        preview.textContent = 'Repreview';
+      } catch (error) {
+        if (current===generation) message.textContent = error.message;
+      } finally {
+        if (current===generation) {
+          preview.disabled = false;
+          options.forEach(node=>node.disabled=false);
+          custom.disabled = delimiter.value!=='custom';
+        }
+      }
+    };
+    release.onclick = async () => {
+      const current = ++generation;
+      preview.disabled = release.disabled = true;
+      output.replaceChildren();
+      message.textContent = 'Cancellation requested…';
+      try {
+        await send('cancel');
+        const state = await send('status');
+        if (state.phase==='cancelling') await waitFor('cancelled',current);
+      } catch (error) {
+        message.textContent = error.message+' Reselect after expiry.';
+      }
+      id = file.value = '';
+      preview.textContent = "Preview";
+      progress.value = 0;
+      file.disabled = false;
+      options.forEach(node=>node.disabled=false);
+      custom.disabled = delimiter.value!=='custom';
+      if (message.textContent==='Cancellation requested…') message.textContent = 'Released. Choose another file.';
+    };
+  }
+
   async function settings(id) {
     for (let attempt = 0; attempt < 40; attempt++) {
       const response = await fetch(endpoint, {cache: 'no-store', mode: 'same-origin'});
@@ -269,7 +481,7 @@
       if (validName(input.value)) submit({action:'create', destination:input.value, revision:data.saved.revision}, 'Create ' + input.value);
     };
     if (!data.lifecycle) element(actions, 'p', 'Creation requires an enabled service and an available private directory outside SD and web storage.');
-    element(actions, 'button', 'Import Data · coming later').disabled = true;
+    if (data.csvPreview) csvPreview(actions);
     const form = element(admin, 'form');
     const box = element(form, 'fieldset');
     box.disabled = data.restart;
@@ -350,6 +562,7 @@
     if (loading || (toggle && !toggle.checked)) return;
     loading = true;
     admin?.replaceChildren();
+    actions?.querySelector('.csv-preview')?.retire();
     actions?.replaceChildren();
     details?.replaceChildren();
     rows.replaceChildren();

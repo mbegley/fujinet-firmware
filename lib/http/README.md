@@ -145,3 +145,56 @@ The 512-row ceiling applies only to definition rebuilds with an explicit
 index or a proposed UNIQUE group. It does not limit ordinary SQL indexing.
 Revalidate requests a new preview and requires fresh confirmation. Neither
 preview nor revalidation extends a previous Force authorization.
+
+### CSV preview
+
+Linux Atari PC builds with `FN_ENABLE_DATABASE=ON` offer CSV preview at
+`/sql-admin` when managed storage is active. The service checks storage
+again at upload time. It needs an owner-only directory (0700), 16 MiB
+free in addition to the file, Linux anonymous temporary files, directory
+locking and access to its own descriptors under `/proc/self/fd`. It leaves
+an empty private `.csv-preview` directory. No CSV import or export is
+available. The preview thread never opens a database.
+
+Use the device session and same-origin policy above. Under
+`/api/v1/sql/transfer/`, POST JSON up to 2048 bytes unless noted below.
+Send no query parameters, content encoding or transfer encoding. Limit
+headers to 4096 bytes, with fewer than 30 distinct fields. All operations
+after begin use the returned 32-digit hex ID in `X-FujiNet-Upload`. Keep
+it private. An open device still allows any reachable client to begin an
+upload. A session or SQL settings change can invalidate the ID.
+
+1. POST `begin` with `{"name":"sample.csv","size":123}`. The name is
+   display metadata up to 128 UTF-8 bytes. Size must be 1 through 16777216.
+   Only one transfer may be active. A 503 with `admitted:false` and
+   `reason:"busy"` means the monitor had no current snapshot. Retry later.
+   A lost response is ambiguous. Never start a new upload automatically.
+2. GET `status` for the phase, reason, received and total bytes,
+   remaining idle seconds and latest result. A POST 202 acknowledges
+   submission. Wait for `receiving` and check `received` before advancing.
+3. POST `chunk` as `application/octet-stream` with `X-FujiNet-Offset` in
+   decimal and exact Content-Length. Send 4096 bytes except the final
+   remainder. Aligned replays must match the stored bytes exactly. Changed
+   replays fail the transfer. The server rejects gaps and partial overlaps.
+4. POST `finalize` with `{}` at the exact length. Wait for `ready`. The
+   service syncs, closes its writer and verifies the SHA-256 digest on a
+   read-only descriptor. It checks again before returning a preview.
+5. POST `preview` with e.g.
+   `{"encoding":"utf8","header":true,"delimiter":"auto","nullTokens":[""]}`.
+   Other encodings are `latin1` and `cp1252`. Choose tab or a printable
+   ASCII separator other than double quote. Automatic suggestion examines
+   up to 64 KiB and flags ambiguity. Up to eight exact unquoted NULL
+   tokens of 32 UTF-8 bytes each are supported. Wait for `result`.
+   Check its error before interpreting any sample. A successful scan
+   checks CSV structure throughout, infers from up to 100 data rows
+   and shows up to ten rows with 80 UTF-8 bytes per cell. Suggestions
+   do not validate a destination. Another preview replaces this result.
+6. POST `cancel` with `{}` to release. Cancellation can remain pending
+   during disk I/O. Idle transfers expire after five minutes and all
+   transfers expire after 30 minutes. Polling does not extend either
+   limit. Reloading requires a new selection. Restart discards the file.
+
+Run `python3 -B tests/sql_transfer.py DIST --large --browser` and
+`python3 -B tests/sql_transfer_storage.py DIST` on Linux. The browser test
+requires Playwright Chromium. Set `CSV_LARGE=1` to exercise the browser
+at the file limit. Use disposable data only.

@@ -35,9 +35,10 @@ public:
         std::deque<SqlOutcome> outcomes;
     };
 
-    static Snapshot current();
+    static uint64_t transferEpoch();
+    static Snapshot current(bool transfer = false);
     static int enqueue(SqlChange change);
-    Snapshot request();
+    Snapshot request(bool transfer = false);
 
 private:
     friend class DatabaseService;

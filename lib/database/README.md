@@ -334,7 +334,7 @@ batches. A synchronous commit or a stalled device can still delay them.
 ### CSV reader and value rules on Atari PC
 
 The enabled build includes a library and a standalone CTest named
-`csv_tests`. These helpers have no HTTP routes or database write access.
+`csv_tests`. The [Linux CSV preview](../http/README.md#csv-preview) uses the reader and sample inference without opening SQLite.
 
 Feed `Csv::Reader` byte chunks, check every returned error and call
 `finish()` only at verified EOF. The synchronous callback borrows one

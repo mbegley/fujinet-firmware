@@ -43,7 +43,7 @@ const assert = require('node:assert/strict');
       await page.waitForURL(url+'sql-admin');
       await panel.getByText('Saved settings · revision 0').waitFor();
       assert.equal(await panel.locator('.radio-container .r-yes-no').count(),2);
-      assert(await panel.getByText('Import Data', {exact:false}).isDisabled());
+      assert.equal(await panel.getByLabel('CSV file').count(), mode === 'on' ? 1 : 0);
       await capture(mode+'-admin-mobile');
       await page.setViewportSize({width:1200,height:900});
       await capture(mode+'-admin');

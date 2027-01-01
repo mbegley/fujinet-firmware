@@ -808,6 +808,9 @@ fnHttpApi::response h_sql_admin(const request &r)
     cJSON_AddBoolToObject(root, "blocked", info.store.blocked);
     cJSON_AddBoolToObject(root, "damaged", info.store.damaged);
     cJSON_AddBoolToObject(root, "lifecycle", info.lifecycle);
+#ifdef __linux__
+    cJSON_AddBoolToObject(root, "csvPreview", info.lifecycle);
+#endif
     auto *sources = cJSON_AddArrayToObject(root, "overrides");
     for (const auto &source : info.store.sources)
         cJSON_AddItemToArray(sources, cJSON_CreateString(source.c_str()));

@@ -35,6 +35,9 @@
 #include "mongoose.h"
 #include <cJSON.h>
 #include "mgHttpClient.h"
+#if defined(FN_ENABLE_DATABASE) && defined(__linux__)
+#include "CsvTransfer.h"
+#endif
 #include "httpService.h"
 #include "httpServiceConfigurator.h"
 #include "httpServiceParser.h"
@@ -1638,9 +1641,26 @@ void fnHttpService::cb(struct mg_connection *c, int ev, void *ev_data)
 {
     static const char *s_root_dir = "data/www";
 
+#if defined(FN_ENABLE_DATABASE) && defined(__linux__)
+    if (ev == MG_EV_HTTP_HDRS)
+    {
+        auto &request = *static_cast<mg_http_message *>(ev_data);
+        if (CsvTransfer::matches(request))
+            CsvTransfer::guard(c, request);
+        return;
+    }
+#endif
     if (ev == MG_EV_HTTP_MSG)
     {
         struct mg_http_message *hm = (struct mg_http_message *) ev_data;
+#if defined(FN_ENABLE_DATABASE) && defined(__linux__)
+        CsvTransfer::checkSession();
+        if (CsvTransfer::matches(*hm))
+        {
+            CsvTransfer::handle(c, *hm);
+            return;
+        }
+#endif
         if (!require_session(c, hm))
         {
             c->is_resp = 0;
@@ -1961,6 +1981,9 @@ void fnHttpService::service()
     if (state.hServer != nullptr)
     {
         mg_mgr_poll(state.hServer, 0);
+#if defined(FN_ENABLE_DATABASE) && defined(__linux__)
+        CsvTransfer::checkSession();
+#endif
 
         if (!m_sseClients.empty())
         {

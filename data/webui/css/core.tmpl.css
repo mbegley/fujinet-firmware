@@ -885,3 +885,12 @@ select:focus+.focus {
     margin: 1rem 0;
 }
 #sql-databases [aria-invalid="true"] { outline: 2px solid #b32c16; }
+
+.csv-preview { min-width:0; overflow-wrap:anywhere; margin:1em 0; }
+.csv-preview label, .csv-preview progress { display:block; margin:.6em 0; }
+.csv-preview input, .csv-preview select, .csv-preview progress { max-width:100%; }
+.csv-preview .csv-scroll { overflow:auto; max-height:28rem; }
+.csv-preview .csv-scroll :is(td,th) { min-width:9em; white-space:pre-wrap; vertical-align:top; }
+#sql-databases.sql-page .csv-scroll tr { display:table-row; }
+#sql-databases.sql-page .csv-scroll th:last-child { display:table-cell; }
+#sql-databases.sql-page .csv-preview select { border:1px solid currentColor; padding:.3rem; }
