@@ -89,6 +89,26 @@ def targets(dist, folder):
     assert fingerprints(root) == before
 
 
+def inspection_limits(dist, folder):
+    root = folder/'limits'
+    root.mkdir(mode=0o700)
+    for name, tables, extra in [('full',64,0), ('wide',64,1), ('many',65,0)]:
+        with sqlite3.connect(root/f'fuji-{name}.db') as db:
+            db.execute('PRAGMA application_id=0x46554a49')
+            for i in range(tables):
+                width = 1 if name == 'many' else 16 + (extra if i == 0 else 0)
+                columns = ','.join(f'c{j}' for j in range(width))
+                db.execute(f'CREATE TABLE t{i}({columns})')
+        db.close()
+    before = fingerprints(root)
+    with instance(dist, CONSOLE_ROOT=root, QUERY_MANAGED=1) as port:
+        schema = inspect(port, 'full')
+        assert len(schema['tables']) == 64 and len(schema['columns']) == 1024
+        for name in ('wide', 'many'):
+            run(port, dict(target(port, name), action='inspect'), 'limit')
+    assert fingerprints(root) == before
+
+
 def check(dist, folder):
     root = folder/'private'
     root.mkdir(mode=0o700)
@@ -185,7 +205,7 @@ def check(dist, folder):
         plan(port, dict(kind='dropTable', table='large'), expected='limit')
         with sqlite3.connect(path) as db:
             assert db.execute('SELECT count(*) FROM large').fetchone() == (30,)
-            for i in range(33):
+            for i in range(65):
                 db.execute(f'CREATE TABLE many{i}(id)')
         db.close()
         run(port, dict(target(port, 'orchard'), action='inspect'), 'limit')
@@ -195,6 +215,7 @@ if __name__=='__main__':
     if not __debug__:
         raise SystemExit('assertions required')
     with tempfile.TemporaryDirectory() as tmp:
+        inspection_limits(Path(sys.argv[1]).resolve(), Path(tmp))
         targets(Path(sys.argv[1]).resolve(), Path(tmp))
         check(Path(sys.argv[1]).resolve(), Path(tmp))
     print('Schema checks passed')

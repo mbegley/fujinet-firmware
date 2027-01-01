@@ -92,7 +92,7 @@ success_is_true describe(sqlite3 *db, std::string &json, int version, bool ordin
         RETURN_ERROR_AS_FALSE();
     json += ",\"tables\":";
     if (rows(db, json, R"(SELECT json_array(name,type,ncol,wr,strict) FROM pragma_table_list
-        WHERE schema='main' AND name NOT GLOB 'sqlite_*' ORDER BY name)", 32).is_error())
+        WHERE schema='main' AND name NOT GLOB 'sqlite_*' ORDER BY name)", 64).is_error())
         RETURN_ERROR_AS_FALSE();
     if (!ordinary)
     {
@@ -102,7 +102,7 @@ success_is_true describe(sqlite3 *db, std::string &json, int version, bool ordin
     json += ",\"columns\":";
     if (rows(db, json, R"(SELECT json_array(s.name,c.name,c.type,c."notnull",c.dflt_value,c.pk,c.hidden)
         FROM main.sqlite_schema s, pragma_table_xinfo(s.name,'main') c
-        WHERE s.type='table' AND s.name NOT GLOB 'sqlite_*' ORDER BY s.name,c.cid)", 256).is_error())
+        WHERE s.type='table' AND s.name NOT GLOB 'sqlite_*' ORDER BY s.name,c.cid)", 1024).is_error())
         RETURN_ERROR_AS_FALSE();
     json += ",\"foreignKeys\":";
     if (rows(db, json, R"(SELECT json_array(s.name,f.id,f.seq,f."from",f."table",f."to",f.on_update,f.on_delete)

@@ -255,6 +255,7 @@ read-only SQLite metadata queries and never samples application rows.
 Ordinary objects named with the `pragma_` prefix could shadow SQLite's
 metadata functions, so those databases are unavailable here. Inspection
 accepts main files up to 8 MiB and returns at most 64 KiB of detail.
+The schema description allows 64 tables or views and 1024 columns in total.
 Virtual tables, views, triggers, generated columns and expression or
 partial indexes can prevent editing. Dependencies can also prevent a
 rename or drop. Remove independent named indexes before dropping a table.

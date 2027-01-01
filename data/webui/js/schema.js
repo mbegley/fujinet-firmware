@@ -105,6 +105,8 @@
       history.replaceState(null,'','/sql-schema?'+query);
     }
     if (result.validation) report(result);
+    if (data.action==='inspect' && result.state==='limit')
+      throw Error('Cannot display the complete schema. Inspection allows up to 64 tables or views, 1024 columns, 64 KiB of metadata and an 8 MiB database. Object counts and processing time are also limited.');
     if (problem(result)) throw Error(problem(result) +
       (result.discarded ? ' Affected work was already discarded.' : ''));
     return result;
