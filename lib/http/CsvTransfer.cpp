@@ -2,6 +2,7 @@
 #include "CsvTransfer.h"
 #include "DatabaseMonitor.h"
 #include "ImportValues.h"
+#include "ImportSource.h"
 #include "Schema.h"
 #include "fnPassword.h"
 #include "fnSession.h"
@@ -89,7 +90,7 @@ int openRoot(const std::string &root)
     return std::exchange(current.fd,-1);
 }
 
-struct Source
+struct Source final : Import::Source
 {
     Descriptor root, folder, writer, reader;
     SqlStore store;
@@ -107,6 +108,14 @@ struct Source
         return same(root.fd,check.fd,true) && same(folder.fd,nested.fd,true);
     }
 
+    bool hasSpace() const
+    {
+        constexpr uint64_t reserve = 16ULL * 1024 * 1024;
+        struct statvfs space{};
+        return !fstatvfs(folder.fd,&space) && space.f_frsize &&
+            space.f_bavail > (reserve + size - received) / space.f_frsize;
+    }
+
     std::string create(SqlStore config, size_t length)
     {
         store = std::move(config);
@@ -119,9 +128,7 @@ struct Source
         folder.fd = openat(root.fd,child,directoryFlags);
         if (!valid() || flock(folder.fd,LOCK_EX|LOCK_NB))
             return "storage";
-        struct statvfs space{};
-        if (fstatvfs(folder.fd,&space) || !space.f_frsize ||
-            space.f_bavail <= (size+Csv::maxFile)/space.f_frsize)
+        if (!hasSpace())
             return "space";
         writer.fd = openat(folder.fd,".",O_TMPFILE|O_EXCL|O_RDWR|O_CLOEXEC,0600);
         if (!same(writer.fd,writer.fd,false))
@@ -141,6 +148,8 @@ struct Source
                 return "read";
             return bytes==View(buffer.data(),bytes.size()) ? "" : "changed-replay";
         }
+        if (!hasSpace())
+            return "space";
         if (pwrite(writer.fd,bytes.data(),bytes.size(),offset)!=ssize_t(bytes.size()))
             return "write";
         mg_sha256_update(&hash,reinterpret_cast<const unsigned char *>(bytes.data()),bytes.size());
@@ -155,7 +164,18 @@ struct Source
             info.st_size==off_t(size);
     }
 
-    std::string scan(const std::atomic<bool> &cancel, auto consume) const
+    size_t length() const override { return size; }
+    std::string sha256() const override { return hex(digest); }
+
+    std::string prefixBytes() const override
+    {
+        std::string bytes(std::min(size,size_t(65536)),0);
+        if (pread(reader.fd,bytes.data(),bytes.size(),0)!=ssize_t(bytes.size()))
+            return {};
+        return bytes;
+    }
+
+    std::string scan(const std::atomic<bool> &cancel, const Consume &consume) const override
     {
         if (!intact())
             return "source";
@@ -198,13 +218,13 @@ struct Options
     std::vector<std::string> tokens;
 };
 
-std::string preview(const Source &source, const Options &options, const std::atomic<bool> &cancel,
+std::string preview(const Import::Source &source, const Options &options, const std::atomic<bool> &cancel,
                     std::string &output)
 {
-    std::string sampleBytes(std::min(source.size,size_t(65536)),0);
-    if (pread(source.reader.fd,sampleBytes.data(),sampleBytes.size(),0)!=ssize_t(sampleBytes.size()))
+    auto sampleBytes = source.prefixBytes();
+    if (sampleBytes.empty())
         return "read";
-    auto suggestion = Csv::suggest(sampleBytes,options.encoding,sampleBytes.size()==source.size);
+    auto suggestion = Csv::suggest(sampleBytes,options.encoding,sampleBytes.size()==source.length());
     char separator = options.delimiter=="auto" ? suggestion.delimiter : options.delimiter.front();
     Import::Sample sample(options.header,options.tokens);
     Csv::Row names;
@@ -213,7 +233,7 @@ std::string preview(const Source &source, const Options &options, const std::ato
         if (!records++ && options.header)
             names = row;
         return sample.observe(row,location);
-    });
+    },source.length());
     auto error = Csv::Error::None;
     auto failure = source.scan(cancel,[&](View bytes) {
         if (error==Csv::Error::None)
@@ -227,7 +247,7 @@ std::string preview(const Source &source, const Options &options, const std::ato
     auto *root = result.get();
     cJSON_AddRawToObject(root,"settings",options.settings.c_str());
     cJSON_AddNumberToObject(root,"version",Import::ruleVersion);
-    cJSON_AddStringToObject(root,"sha256",hex(source.digest).c_str());
+    cJSON_AddStringToObject(root,"sha256",source.sha256().c_str());
     cJSON_AddStringToObject(root,"delimiter",std::string(1,separator).c_str());
     cJSON_AddBoolToObject(root,"ambiguous",options.delimiter=="auto" && suggestion.ambiguous);
     cJSON_AddNumberToObject(root,"records",records-(names.empty()?0:1));
@@ -305,6 +325,7 @@ class Transfer
     void run()
     {
         std::unique_ptr<Source> source;
+        Import::SourcePin sealed;
         std::unique_lock lock(mutex);
         while (!stopping)
         {
@@ -318,6 +339,7 @@ class Transfer
                 phase = "cancelling";
                 lock.unlock();
                 source.reset();
+                sealed.reset();
                 lock.lock();
                 phase = cancel ? "cancelled" : "expired";
                 output.clear();
@@ -343,9 +365,13 @@ class Transfer
                 else if (job.operation=="chunk")
                     failure = source->writeBlock(job.offset,job.data);
                 else if (job.operation=="finalize")
+                {
                     failure = source->seal(cancel);
+                    if (failure.empty())
+                        sealed = std::move(source);
+                }
                 else
-                    failure = preview(*source,job.options,cancel,result);
+                    failure = preview(*sealed,job.options,cancel,result);
             }
             catch (const std::bad_alloc &)
             {
@@ -362,10 +388,11 @@ class Transfer
                 active = false;
                 lock.unlock();
                 source.reset();
+                sealed.reset();
                 lock.lock();
                 continue;
             }
-            received = source->received;
+            received = sealed ? sealed->length() : source->received;
             output = std::move(result);
             phase = job.operation=="preview" ? "result" : job.operation=="finalize" ? "ready" : "receiving";
         }
@@ -409,6 +436,8 @@ public:
                 return {503,"{\"admitted\":false,\"reason\":\"busy\"}"};
             if (!info.lifecycle || epoch!=DatabaseMonitor::transferEpoch())
                 return {503};
+            if (job.total > info.store.active.csvMiB * 1024ULL * 1024)
+                return {413};
             job.store = std::move(info.store);
             std::array<unsigned char,16> bytes;
             if (getrandom(bytes.data(),bytes.size(),GRND_NONBLOCK)!=ssize_t(bytes.size()))
@@ -419,7 +448,7 @@ public:
             received = 0;
             reason.clear();
             phase = "allocating";
-            limit = now+30min;
+            limit = now+2h;
             active = true;
         }
         else

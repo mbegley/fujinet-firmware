@@ -45,7 +45,7 @@ class Client:
         return json.loads(body)
 
     def wait(self, phase):
-        for _ in range(500):
+        for _ in range(5000):
             status = self.call('status')
             if status['phase'] == phase:
                 return status
@@ -97,7 +97,7 @@ def run(port, root):
         with socket.create_connection(('127.0.0.1',port),timeout=3) as sock:
             sock.sendall(f'POST {API}chunk HTTP/1.1\r\nHost: localhost\r\n{header}\r\n\r\n'.encode())
             assert f' {code} '.encode() in sock.recv(512)
-    client.call('begin', dict(name='a', size=16777217), expect=413)
+    client.call('begin', dict(name='a', size=268435457), expect=413)
     client.call('begin', dict(name='a', size=0), expect=400)
     client.call('begin', expect=403, Origin='http://other')
     client.call('begin', expect=415, **{'Content-Type':'text/plain'})

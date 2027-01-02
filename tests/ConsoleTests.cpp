@@ -1,6 +1,7 @@
 #include "DatabaseService.h"
 #include <doctest/doctest.h>
 #include "ConsoleSession.h"
+#include "QuerySave.h"
 #include <filesystem>
 #include <random>
 
@@ -339,6 +340,25 @@ TEST_CASE("Console save uses the source key and preserves edits after rollback")
     CHECK(count[0] == 0);
     REQUIRE(c.query("DROP TABLE t", "").state == State::Complete);
     CHECK(c.send('V', r.handle, {0,0}).error == Error::Object);
+}
+
+TEST_CASE("Replacement makes earlier console handles stale despite identical keys and values")
+{
+    Console c(ConsoleSession::Access::Disposable);
+    auto old = c.query("SELECT x FROM t ORDER BY id", "old");
+    sqlite3 *other = nullptr;
+    REQUIRE(sqlite3_open(c.path.c_str(), &other) == SQLITE_OK);
+    REQUIRE(sqlite3_exec(other, "BEGIN;DELETE FROM t;INSERT INTO t VALUES(1,'a'),(2,'b'),(3,'c');COMMIT",
+                         nullptr, nullptr, nullptr) == SQLITE_OK);
+    QuerySave::invalidateGeneration(QuerySave::identity(other));
+    REQUIRE(sqlite3_close(other) == SQLITE_OK);
+    auto fresh = c.query("SELECT x FROM t ORDER BY id", "fresh");
+    REQUIRE(c.send('R', old.handle).state == State::Complete);
+    REQUIRE(c.send('W', old.handle, {1,0,0,0,'T',1,0,'d'}).state == State::Complete);
+    CHECK(c.send('V', old.handle, {1,0}).error == Error::Object);
+    CHECK(c.send('V', old.handle, {0,0}).error == Error::Object);
+    REQUIRE(c.send('W', fresh.handle, {1,0,0,0,'T',1,0,'e'}).state == State::Complete);
+    CHECK(c.send('V', fresh.handle, {1,0}).state == State::Complete);
 }
 
 TEST_CASE("Console rejects updates through ambiguous projections")

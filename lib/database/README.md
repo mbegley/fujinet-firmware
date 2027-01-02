@@ -351,7 +351,9 @@ CR, LF and CRLF end records outside quotes and are preserved inside.
 A blank line yields one empty field. A trailing delimiter adds an empty
 field. Empty input has no records. Reject NUL, malformed text, undefined
 Windows-1252 bytes, quote errors and inconsistent widths. The reader
-limits input to 16 MiB, records to 16 KiB (excluding their terminator),
+checks the source byte limit supplied at construction, with a 512 MiB
+ceiling. The preview passes the sealed length after upload admission.
+The reader limits records to 16 KiB (excluding their terminator),
 fields to 4096 payload bytes before and after decoding, and width to 16.
 
 `Import::Sample` optionally consumes a header. Its ten-row preview caps

@@ -105,11 +105,12 @@ void grammar()
     CHECK(suggest("a,b;c\n1,2;3",Encoding::Utf8,true).ambiguous);
     CHECK(suggest("a|b\nx|\"unfinished",Encoding::Utf8,false).delimiter=='|');
     CHECK(suggest("a\tb\n1\t2",Encoding::Utf8,true).delimiter=='\t');
-    Reader large(',',Encoding::Utf8,discard);
+    constexpr size_t testLimit = 17 * 1024 * 1024;
+    Reader large(',',Encoding::Utf8,discard,testLimit);
     auto block = std::string(4095,'x')+"\n";
-    for (size_t i=0; i<maxFile/block.size(); ++i)
+    for (size_t i=0; i<testLimit/block.size(); ++i)
         CHECK(large.feed(block)==Error::None);
-    CHECK(large.position().offset==maxFile);
+    CHECK(large.position().offset==testLimit);
     CHECK(large.feed("x")==Error::FileSize);
 }
 

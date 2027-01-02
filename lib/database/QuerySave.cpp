@@ -10,6 +10,35 @@ using namespace Persistence;
 #include <fcntl.h>
 #endif
 
+namespace
+{
+// The database worker owns both clients. Only live snapshots keep a generation alive.
+thread_local std::map<std::string, std::weak_ptr<const ResultSnapshot::Generation>> generations;
+}
+
+void QuerySave::captureGeneration(ResultSnapshot &result)
+{
+    std::erase_if(generations, [](const auto &entry) { return entry.second.expired(); });
+    auto &token = generations[result.fileIdentity];
+    result.generation = token.lock();
+    if (!result.generation)
+    {
+        result.generation = std::make_shared<ResultSnapshot::Generation>();
+        token = result.generation;
+    }
+}
+
+void QuerySave::invalidateGeneration(const std::string &identity)
+{
+    generations.erase(identity);
+}
+
+bool QuerySave::currentGeneration(const ResultSnapshot &result)
+{
+    auto found = generations.find(result.fileIdentity);
+    return result.generation && found != generations.end() && found->second.lock() == result.generation;
+}
+
 std::string QuerySave::identity(sqlite3 *db)
 {
     const char *file = sqlite3_db_filename(db, "main");
@@ -139,6 +168,7 @@ sqlite3_stmt *QuerySave::captureKeys(sqlite3 *db, sqlite3_stmt *original, Result
     result.hidden = hidden;
     result.schemaVersion = version;
     result.fileIdentity = identity(db);
+    captureGeneration(result);
     return stmt.release();
 }
 
@@ -392,7 +422,7 @@ int ReadQuery::save(uint16_t position, size_t budget, const Renderer &render, bo
         rc = execute("BEGIN IMMEDIATE");
         int moved = 0;
         if (rc == SQLITE_OK && (sqlite3_file_control(_connection, "main", SQLITE_FCNTL_HAS_MOVED, &moved) != SQLITE_OK ||
-            moved || result.fileIdentity.empty() || QuerySave::identity(_connection) != result.fileIdentity ||
+            moved || !QuerySave::currentGeneration(result) || result.fileIdentity.empty() || QuerySave::identity(_connection) != result.fileIdentity ||
             QuerySave::schema(_connection) != result.schemaVersion))
             rc = SQLITE_SCHEMA;
         if (rc == SQLITE_OK)

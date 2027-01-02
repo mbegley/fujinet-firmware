@@ -31,6 +31,8 @@ public:
         std::vector<int64_t> keys;
     };
     std::vector<Source> sources;
+    struct Generation {};
+    std::shared_ptr<const Generation> generation;
     std::string fileIdentity;
     bool transactional = false;
     int schemaVersion = -1;

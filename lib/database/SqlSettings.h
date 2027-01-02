@@ -15,6 +15,7 @@ struct SqlSettings
         Access access;
         bool operator==(const Rule &) const = default;
     };
+    unsigned csvMiB = 256;
     unsigned revision = 0;
     bool enabled = false, managed = false, writes = false, catalog = false;
     unsigned rows = 4096, columns = 16, idle = 60, upload = 5;
@@ -46,6 +47,7 @@ struct SqlStore
 struct SqlChange
 {
     SqlSettings settings;
+    bool preserveCsvLimit = false;
     std::string id, name, identity, confirmation, action, destination;
     SqlSettings::Access access{};
     std::string ddl, table, object, ticket, target;

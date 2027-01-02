@@ -4,10 +4,10 @@
 
 namespace Csv
 {
-Reader::Reader(char delimiter, Encoding encoding, Consumer consume)
-    : _delimiter(delimiter), _encoding(encoding), _consume(std::move(consume))
+Reader::Reader(char delimiter, Encoding encoding, Consumer consume, size_t byteLimit)
+    : _delimiter(delimiter), _encoding(encoding), _consume(std::move(consume)), _byteLimit(byteLimit)
 {
-    if (!_consume || (_delimiter != '\t' && (_delimiter < 32 || _delimiter > 126 || _delimiter == '"')) ||
+    if (_byteLimit > maxFile || !_consume || (_delimiter != '\t' && (_delimiter < 32 || _delimiter > 126 || _delimiter == '"')) ||
         (encoding != Encoding::Utf8 && encoding != Encoding::Latin1 && encoding != Encoding::Windows1252))
         _error = Error::Settings;
 }
@@ -135,7 +135,7 @@ Error Reader::feed(std::string_view chunk)
     {
         if (_error != Error::None)
             break;
-        if (_position.offset == maxFile)
+        if (_position.offset == _byteLimit)
             return _error = Error::FileSize;
         if (_encoding == Encoding::Utf8 && !_position.offset && byte == 0xef)
             _prefix += static_cast<char>(byte);

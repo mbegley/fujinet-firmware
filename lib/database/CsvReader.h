@@ -8,7 +8,7 @@
 
 namespace Csv
 {
-constexpr size_t maxFile = 16 * 1024 * 1024;
+constexpr size_t maxFile = 512 * 1024 * 1024;
 constexpr size_t maxRecord = 16384;
 constexpr size_t maxField = 4096;
 constexpr size_t maxColumns = 16;
@@ -31,7 +31,7 @@ using Consumer = std::function<Error(const Row &, Location)>;
 class Reader
 {
 public:
-    Reader(char delimiter, Encoding encoding, Consumer consume);
+    Reader(char delimiter, Encoding encoding, Consumer consume, size_t byteLimit = maxFile);
     Error feed(std::string_view chunk);
     Error finish();
     Location position() const { return _position; }
@@ -46,6 +46,7 @@ private:
     const unsigned char _delimiter;
     const Encoding _encoding;
     Consumer _consume;
+    const size_t _byteLimit;
     Location _position, _start;
     Error _error = Error::None;
     State _state = State::Start;

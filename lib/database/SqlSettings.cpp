@@ -27,7 +27,12 @@ uint32_t checksum(std::string_view bytes)
 std::string encode(const SqlSettings &s)
 {
     std::ostringstream out;
-    out << "FN-SQL-1 " << s.revision << ' ' << s.enabled << ' ' << s.managed << ' '
+    // Keep default settings byte-identical for pending lifecycle checksums.
+    if (s.csvMiB == 256)
+        out << "FN-SQL-1 ";
+    else
+        out << "FN-SQL-2 " << s.csvMiB << ' ';
+    out << s.revision << ' ' << s.enabled << ' ' << s.managed << ' '
         << s.writes << ' ' << s.catalog << ' ' << s.rows << ' ' << s.columns << ' '
         << s.idle << ' ' << s.upload << ' ' << std::quoted(s.root) << ' ' << s.rules.size() << '\n';
     for (const auto &[name, rule] : s.rules)
@@ -55,7 +60,8 @@ std::optional<SqlSettings> readSettings(const std::string &file)
     SqlSettings s;
     std::string magic;
     unsigned count;
-    if (!(in >> magic >> s.revision >> s.enabled >> s.managed >> s.writes >> s.catalog
+    if (!(in >> magic) || (magic == "FN-SQL-2" && !(in >> s.csvMiB)) ||
+        !(in >> s.revision >> s.enabled >> s.managed >> s.writes >> s.catalog
           >> s.rows >> s.columns >> s.idle >> s.upload >> std::quoted(s.root) >> count)
         || count > 16 || !s.revision)
         return {};
@@ -76,7 +82,7 @@ std::optional<SqlSettings> readSettings(const std::string &file)
 
 bool SqlSettings::valid() const
 {
-    return revision < 2147483647 && rows && rows <= QueryLimits::maxRows && columns && columns <= QueryLimits::maxColumns &&
+    return csvMiB && csvMiB <= 512 && revision < 2147483647 && rows && rows <= QueryLimits::maxRows && columns && columns <= QueryLimits::maxColumns &&
         idle && idle <= 65535 && upload && upload <= 65535 && root.size() <= 512 &&
         std::none_of(root.begin(), root.end(), [](unsigned char c) { return c < 32; }) &&
         (managed || (!writes && !catalog)) && (!enabled || !managed || !root.empty());

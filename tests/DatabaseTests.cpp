@@ -3,6 +3,7 @@
 #include "fnDatabase.h"
 #include "DatabaseService.h"
 #include "QuerySave.h"
+#include "ImportRow.h"
 #include "QueryText.h"
 #include <algorithm>
 #include <filesystem>
@@ -1010,6 +1011,18 @@ TEST_CASE("Saved snapshot uses captured identities and reconciles shared fields"
     edit(1,0,"15");
     save(1);
     CHECK(row(1) == "15");
+    auto identity = query.result()->fileIdentity;
+    sql("DELETE FROM b WHERE id=7");
+    sql("INSERT INTO b(id,k,p) VALUES(7,-1,15)");
+    QuerySave::invalidateGeneration(identity);
+    edit(1,0,"16");
+    save(0,SQLITE_SCHEMA,1);
+    save(0,SQLITE_SCHEMA);
+    revert();
+    sql("SELECT p FROM b");
+    CHECK(row(1) == "15");
+    edit(1,0,"16");
+    save(1);
 }
 
 TEST_CASE("Save bounds validation, rejects trigger effects and rolls back fanout")
@@ -2858,4 +2871,89 @@ TEST_CASE("SQL monitor coalesces reads and outlives service shutdown safely")
     CHECK(DatabaseMonitor::current().state == State::Busy);
     stopping.shutdown();
     CHECK(DatabaseMonitor::current().state == State::Stopped);
+}
+
+TEST_CASE("CSV mapped row readback detects affinity changes and ambiguous keys")
+{
+    using namespace Import;
+    Fixture fixture;
+    fixture.create("CREATE TABLE t(id INTEGER PRIMARY KEY,x NUMERIC,y TEXT UNIQUE,z INTEGER DEFAULT 9)");
+    sqlite3 *db = nullptr;
+    REQUIRE(sqlite3_open(fixture.path.c_str(),&db)==SQLITE_OK);
+    REQUIRE(sqlite3_exec(db,"BEGIN",nullptr,nullptr,nullptr)==SQLITE_OK);
+    {
+        Rule integer;
+        integer.type = Type::Integer;
+        RowWriter writer(db,"t",{{1,"id",integer},{0,"y",{}},{2,"x",integer}});
+        Csv::Row row{{"001"},{"42"},{"12"}};
+        CHECK(writer.insert(row).state==RowState::Inserted);
+        CHECK(writer.insert(row).state==RowState::Constraint);
+        row[1].text.clear();
+        CHECK(writer.insert(row).state==RowState::Conversion);
+        row[1].text = "43";
+        CHECK(writer.insert(row).state==RowState::Constraint);
+        row[0].text = "002";
+        CHECK(writer.insert(row).state==RowState::Inserted);
+        RowWriter collision(db,"t",{{0,"y",{}},{1,"Y",{}}});
+        CHECK(collision.insert(row).state==RowState::MappingError);
+        RowWriter ambiguous(db,"t",{{0,"x",{}}});
+        CHECK(ambiguous.insert(row).state==RowState::Readback);
+    }
+    REQUIRE(sqlite3_exec(db,"ROLLBACK",nullptr,nullptr,nullptr)==SQLITE_OK);
+    REQUIRE(sqlite3_close(db)==SQLITE_OK);
+    {
+        REQUIRE(sqlite3_open_v2(fixture.path.c_str(),&db,SQLITE_OPEN_READONLY,nullptr)==SQLITE_OK);
+        auto stmt = Persistence::prepare(db,"SELECT count(*) FROM t");
+        REQUIRE(stmt);
+        REQUIRE(sqlite3_step(stmt.get())==SQLITE_ROW);
+        CHECK(sqlite3_column_int(stmt.get(),0)==0);
+    }
+    REQUIRE(sqlite3_close(db)==SQLITE_OK);
+}
+
+TEST_CASE("CSV staged rows stream through one indexed transaction above 16 MiB")
+{
+    using namespace Import;
+    Fixture fixture;
+    fixture.create("CREATE TABLE t(id INTEGER PRIMARY KEY,code TEXT UNIQUE,payload TEXT,number REAL,flag INTEGER DEFAULT 7)");
+    sqlite3 *db = nullptr;
+    REQUIRE(sqlite3_open(fixture.path.c_str(),&db)==SQLITE_OK);
+    REQUIRE(sqlite3_exec(db,"BEGIN IMMEDIATE",nullptr,nullptr,nullptr)==SQLITE_OK);
+    constexpr size_t count = 18000;
+    constexpr size_t length = count * 1024;
+    {
+        Rule real;
+        real.type = Type::Real;
+        RowWriter writer(db,"t",{{2,"payload",{}},{0,"code",{}},{1,"number",real}});
+        Csv::Reader parser(',',Csv::Encoding::Utf8,[&](const Csv::Row &row, Csv::Location) {
+            return writer.insert(row).state==RowState::Inserted ? Csv::Error::None : Csv::Error::Cancelled;
+        },length);
+        std::string block;
+        for (size_t i=0; i<count; ++i)
+        {
+            block += "0"+std::to_string(100000+i)+",1.25,"+std::string(1010,'x')+"\n";
+            if (block.size()==4096)
+            {
+                REQUIRE(parser.feed(block)==Csv::Error::None);
+                block.clear();
+            }
+        }
+        REQUIRE(parser.finish()==Csv::Error::None);
+        REQUIRE(parser.position().offset==length);
+    }
+    REQUIRE(sqlite3_exec(db,"COMMIT",nullptr,nullptr,nullptr)==SQLITE_OK);
+    REQUIRE(sqlite3_close(db)==SQLITE_OK);
+    REQUIRE(sqlite3_open_v2(fixture.path.c_str(),&db,SQLITE_OPEN_READONLY,nullptr)==SQLITE_OK);
+    {
+        auto stmt = Persistence::prepare(db,"SELECT count(*) FROM t WHERE typeof(code)='text' AND "
+            "code='0'||(99999+id) AND typeof(number)='real' AND number=1.25 AND flag=7 AND length(payload)=1010");
+        REQUIRE(stmt);
+        REQUIRE(sqlite3_step(stmt.get())==SQLITE_ROW);
+        CHECK(sqlite3_column_int(stmt.get(),0)==count);
+        auto integrity = Persistence::prepare(db,"PRAGMA integrity_check");
+        REQUIRE(integrity);
+        REQUIRE(sqlite3_step(integrity.get())==SQLITE_ROW);
+        CHECK(std::string(reinterpret_cast<const char *>(sqlite3_column_text(integrity.get(),0)))=="ok");
+    }
+    REQUIRE(sqlite3_close(db)==SQLITE_OK);
 }

@@ -94,6 +94,7 @@ sqlite3_stmt *ConsoleSession::withKey(sqlite3_stmt *stmt, ResultSnapshot &r, Byt
     r.schemaVersion = schemaVersion();
     r.transactional = !sqlite3_get_autocommit(_db);
     r.fileIdentity = QuerySave::identity(_db);
+    QuerySave::captureGeneration(r);
     r.sources = std::move(sources);
     return keyed.release();
 }
@@ -340,7 +341,7 @@ void ConsoleSession::save(ResultSnapshot &r, uint16_t position)
     if (rc != SQLITE_OK)
         return sqlError(rc);
     int moved = 0;
-    if (r.schemaVersion < 0 || r.fileIdentity.empty() || QuerySave::identity(_db) != r.fileIdentity ||
+    if (r.schemaVersion < 0 || !QuerySave::currentGeneration(r) || r.fileIdentity.empty() || QuerySave::identity(_db) != r.fileIdentity ||
         sqlite3_file_control(_db, "main", SQLITE_FCNTL_HAS_MOVED, &moved) != SQLITE_OK ||
         moved || schemaVersion() != r.schemaVersion)
         rc = SQLITE_SCHEMA;

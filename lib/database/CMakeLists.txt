@@ -8,6 +8,7 @@ add_library(fuji_database STATIC
     SqlConversion.cpp
     CsvReader.cpp
     ImportValues.cpp
+    ImportRow.cpp
     ReadQuery.cpp
     QueryEdits.cpp
     Persistence.cpp

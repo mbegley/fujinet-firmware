@@ -165,7 +165,13 @@ it private. An open device still allows any reachable client to begin an
 upload. A session or SQL settings change can invalidate the ID.
 
 1. POST `begin` with `{"name":"sample.csv","size":123}`. The name is
-   display metadata up to 128 UTF-8 bytes. Size must be 1 through 16777216.
+   display metadata up to 128 UTF-8 bytes. Size must be positive and at
+   most the effective CSV upload limit. Set `csvMiB` in SQL Administration
+   to a whole number from 1 to 512. The default is 256 MiB. Older settings
+   files use this default. An older client omitting the field preserves
+   the saved limit. A custom limit uses FN-SQL-2 on disk. Set it back to
+   256 before moving a settings file to firmware supporting only FN-SQL-1.
+   Upload capacity does not imply database import support.
    Only one transfer may be active. A 503 with `admitted:false` and
    `reason:"busy"` means the monitor had no current snapshot. Retry later.
    A lost response is ambiguous. Never start a new upload automatically.
@@ -191,10 +197,11 @@ upload. A session or SQL settings change can invalidate the ID.
    do not validate a destination. Another preview replaces this result.
 6. POST `cancel` with `{}` to release. Cancellation can remain pending
    during disk I/O. Idle transfers expire after five minutes and all
-   transfers expire after 30 minutes. Polling does not extend either
+   transfers expire after two hours. Polling does not extend either
    limit. Reloading requires a new selection. Restart discards the file.
 
 Run `python3 -B tests/sql_transfer.py DIST --large --browser` and
 `python3 -B tests/sql_transfer_storage.py DIST` on Linux. The browser test
 requires Playwright Chromium. Set `CSV_LARGE=1` to exercise the browser
-at the file limit. Use disposable data only.
+with 16 MiB. Use `python3 -B tests/sql_upload_limit.py DIST --full` for
+the 256 MiB streaming check and custom limits. Use disposable data only.

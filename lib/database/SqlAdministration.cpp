@@ -55,6 +55,8 @@ void DatabaseService::administer(const SqlChange &job, SqlOutcome &out)
         return;
     auto next = job.settings;
     next.rules = _store.saved.rules;
+    if (job.preserveCsvLimit)
+        next.csvMiB = _store.saved.csvMiB;
     const auto &old = _store.active;
     const bool schema =
 #ifdef FN_REBUILD_TEST

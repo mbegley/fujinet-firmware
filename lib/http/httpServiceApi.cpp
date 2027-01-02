@@ -597,6 +597,7 @@ void settingsJson(cJSON *object, const SqlSettings &s)
     cJSON_AddNumberToObject(object, "columns", s.columns);
     cJSON_AddNumberToObject(object, "idle", s.idle);
     cJSON_AddNumberToObject(object, "upload", s.upload);
+    cJSON_AddNumberToObject(object, "csvMiB", s.csvMiB);
     cJSON_AddStringToObject(object, "root", s.root.c_str());
 }
 
@@ -673,8 +674,10 @@ std::optional<SqlChange> parseChange(const request &r, bool catalog)
     else if (!flag("enabled", s.enabled) || !flag("managed", s.managed) ||
         !flag("writes", s.writes) || !flag("catalog", s.catalog) || !text("root", s.root, 512) ||
         !number("rows", s.rows) || !number("columns", s.columns) ||
-        !number("idle", s.idle) || !number("upload", s.upload) || !s.valid())
+        !number("idle", s.idle) || !number("upload", s.upload) ||
+        (cJSON_GetObjectItemCaseSensitive(json.get(), "csvMiB") && !number("csvMiB", s.csvMiB)) || !s.valid())
         return {};
+    job.preserveCsvLimit = !catalog && job.name.empty() && !cJSON_GetObjectItemCaseSensitive(json.get(), "csvMiB");
     if (fields != cJSON_GetArraySize(json.get()))
         return {};
     return job;

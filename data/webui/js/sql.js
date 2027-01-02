@@ -131,7 +131,7 @@
   const labels = {
     enabled: 'Enable service', root: 'Private directory', managed: 'Q managed read',
     writes: 'Q managed write', catalog: 'Q create/drop', rows: 'Result rows',
-    columns: 'Columns', idle: 'Idle minutes', upload: 'Upload minutes'
+    columns: 'Columns', idle: 'Idle minutes', upload: 'Upload minutes', csvMiB: 'CSV upload limit (MiB)'
   };
 
   function element(parent, tag, text = '') {
@@ -141,11 +141,11 @@
     return node;
   }
 
-  function csvPreview(parent) {
+  function csvPreview(parent, maxMiB) {
     const box = element(parent,'fieldset');
     box.className = 'csv-preview';
     element(box,'legend','CSV preview');
-    element(box,'p','Preview only — database import is not yet available. Choose a file up to 16 MiB.');
+    element(box,'p','Preview only — database import is not yet available. Choose a file up to ' + maxMiB + ' MiB.');
     const field = (title,tag='input') => element(element(box,'label',title+' '),tag);
     const file = field('CSV file');
     file.type = 'file';
@@ -154,6 +154,7 @@
     const progress = element(box,'progress');
     progress.setAttribute('aria-label','Bytes received');
     progress.value = 0;
+    const expiry = element(box,'small');
     const message = element(box,'p');
     message.setAttribute('role','status');
     const choice = (name,items) => {
@@ -176,14 +177,14 @@
     token.maxLength = 32;
     const preview = element(box,'button','Preview');
     const output = element(box,'div');
-    element(box,'small','Releases after 5 idle minutes or 30 minutes total. Release before leaving. Reloading requires reselecting the file.');
+    element(box,'small','Releases after 5 idle minutes or 2 hours total. Release before leaving. Reloading requires reselecting the file.');
     let id = '', generation = 0;
     upload.disabled = release.disabled = preview.disabled = true;
     file.onchange = () => {
       const selected = file.files[0];
-      upload.disabled = !selected || !selected.size || selected.size > 16777216 ||
+      upload.disabled = !selected || !selected.size || selected.size > maxMiB * 1024 * 1024 ||
         new TextEncoder().encode(selected.name).length > 128;
-      message.textContent = upload.disabled ? 'Choose a nonempty file up to 16 MiB with a name up to 128 bytes.' :
+      message.textContent = upload.disabled ? 'Choose a nonempty file up to ' + maxMiB + ' MiB with a name up to 128 bytes.' :
         selected.name+' · '+selected.size+' bytes';
     };
     const options = [encoding,delimiter,custom,header,empty,token];
@@ -250,6 +251,7 @@
       while (current===generation) {
         const state = await send('status');
         if (current!==generation) break;
+        expiry.textContent = 'Expires in '+state.expiresIn+' seconds at last check.';
         if (state.phase===expected) return state;
         if (['failed','expired','cancelled'].includes(state.phase))
           throw new Error('Transfer '+state.phase+' '+state.reason+'. Release and reselect.');
@@ -343,6 +345,7 @@
       } catch (error) {
         message.textContent = error.message+' Reselect after expiry.';
       }
+      expiry.textContent = '';
       id = file.value = '';
       preview.textContent = "Preview";
       progress.value = 0;
@@ -481,7 +484,7 @@
       if (validName(input.value)) submit({action:'create', destination:input.value, revision:data.saved.revision}, 'Create ' + input.value);
     };
     if (!data.lifecycle) element(actions, 'p', 'Creation requires an enabled service and an available private directory outside SD and web storage.');
-    if (data.csvPreview) csvPreview(actions);
+    if (data.csvPreview) csvPreview(actions, data.effective.csvMiB);
     const form = element(admin, 'form');
     const box = element(form, 'fieldset');
     box.disabled = data.restart;
@@ -524,7 +527,7 @@
         if (typeof value === 'number') {
           input.type = 'number';
           input.min = 1;
-          input.max = {rows: 32768, columns: 32}[key] || 65535;
+          input.max = {rows: 32768, columns: 32, csvMiB: 512}[key] || 65535;
           input.required = true;
         } else input.maxLength = 512;
       }
